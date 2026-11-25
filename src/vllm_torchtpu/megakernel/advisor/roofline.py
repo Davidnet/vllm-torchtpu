@@ -468,6 +468,15 @@ def compute_break_even_host_head_delta_us(
     return round(max(0.0, scope_device_us - per_op_device_us), 2)
 
 
+def is_hbm_pool_overflow(
+    hbm_used_bytes: float,
+    hbm_capacity_bytes: float,
+    hbm_utilization_cap: float,
+) -> bool:
+    """Return whether used HBM bytes exceed the capped HBM pool."""
+    return hbm_used_bytes > hbm_utilization_cap * hbm_capacity_bytes
+
+
 def validate_workload(
     profile: ModelProfile | str | Mapping[str, object],
     chip: ChipSpec | str,
@@ -486,9 +495,10 @@ def validate_workload(
     if has_hard:
         return tuple(reasons)
     scope_context = _build_scope_context(resolved_profile, workload, chip_spec)
-    if (
-        scope_context.hbm_used
-        > workload.hbm_utilization_cap * chip_spec.hbm_capacity_bytes
+    if is_hbm_pool_overflow(
+        scope_context.hbm_used,
+        chip_spec.hbm_capacity_bytes,
+        workload.hbm_utilization_cap,
     ):
         reasons.append("hbm_pool_overflow")
     return tuple(reasons)
@@ -2180,6 +2190,11 @@ def _evaluate_whole_step_microbatched(
         )
         sub_ctx = replace(
             built_sub,
+            first_slot_bytes=(
+                0.0
+                if scope_context.first_slot_bytes == 0.0
+                else built_sub.first_slot_bytes
+            ),
             lat_coll=scope_context.lat_coll,
             lat_coll_upper=scope_context.lat_coll_upper,
             ar_base_lat_s=scope_context.ar_base_lat_s,
