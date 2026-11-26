@@ -87,7 +87,9 @@ from vllm_torchtpu.roofline.step import _draft_geom_for_spec
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from vllm_torchtpu.roofline.chips import ChipSpec
     from vllm_torchtpu.roofline.geometry import ModelGeometry
+    from vllm_torchtpu.roofline.modules import Dtypes
 
 _MIN_EP_RANKS = 2
 _PP_BATCH_CAP_CHECK_TOP_K = 3
@@ -706,6 +708,7 @@ def test_disagg_prefill_batched_soundness_and_dp_scaling(
     bundle = load_locked_bundle(fixture_name)
     geometry, dtypes = bundle.geometry, bundle.dtypes
     chip = CHIPS["tpu7x"]
+    unbounded_dcn_chip = replace(chip, dcn_bw=1.0e15)
     topology = TOPOLOGIES["2x2x1"]
     pref_dp1 = Parallel(tp=2, dp=1)
     pref_dp2 = Parallel(tp=2, dp=2)
@@ -723,7 +726,7 @@ def test_disagg_prefill_batched_soundness_and_dp_scaling(
     capacity_dp1 = pool_capacity_bound(
         geometry,
         dtypes,
-        chip,
+        unbounded_dcn_chip,
         scenario,
         prefill_par=pref_dp1,
         prefill_topo=topology,
@@ -734,6 +737,19 @@ def test_disagg_prefill_batched_soundness_and_dp_scaling(
         replica_batch_cap=16,
     )
     capacity_dp2 = pool_capacity_bound(
+        geometry,
+        dtypes,
+        unbounded_dcn_chip,
+        scenario,
+        prefill_par=pref_dp2,
+        prefill_topo=topology,
+        decode_par=dec_par,
+        decode_topo=topology,
+        prefill_instances=1,
+        decode_instances=1,
+        replica_batch_cap=16,
+    )
+    default_dp2 = pool_capacity_bound(
         geometry,
         dtypes,
         chip,
@@ -763,6 +779,7 @@ def test_disagg_prefill_batched_soundness_and_dp_scaling(
     assert math.isfinite(capacity_dp1)
     assert capacity_dp1 >= batched_rate * (1.0 - 1e-5)
     assert capacity_dp2 == pytest.approx(2.0 * capacity_dp1, rel=1e-6)
+    assert default_dp2 <= capacity_dp2 + _EPS_TPUT
 
 
 @pytest.mark.parametrize("fixture_name", LOCKED_FIXTURE_FILES)
@@ -1106,6 +1123,105 @@ def test_physics_min_step_pruning_and_invariants_across_all_4_basis_fixtures(
     )
 
 
+def _check_disagg_pp_part_invariants(
+    models: tuple[tuple[ModelGeometry, Dtypes], ...],
+    chip_base: ChipSpec,
+) -> None:
+    """Verify disagg PP partition candidates match pp_part-aware solver bounds."""
+    disagg_scen = TrafficScenario(
+        name="prop-disagg-pp-part",
+        isl=4096,
+        osl=256,
+        prefix_hit_rate=0.5,
+        accept_len=1.0,
+        think_time_s=0.0,
+        concurrencies=(8, 64),
+        kv_working_set_turns=1.0,
+    )
+    pp_candidates_checked = 0
+    for geometry, dtypes in models:
+        disagg_plan = solve_serving_plan(
+            geometry,
+            dtypes,
+            chip_base,
+            disagg_scen,
+            SolveOptions(
+                mode="disagg",
+                max_chips=16,
+                topologies=(TOPOLOGIES["2x2x1"], TOPOLOGIES["2x2x2"]),
+                include_pairs=True,
+            ),
+        )
+        for point in disagg_plan.candidates:
+            pre_pool = point.prefill_pool
+            if pre_pool is None or pre_pool.pp <= 1:
+                continue
+            pp_candidates_checked += 1
+            pre_topo = TOPOLOGIES[pre_pool.topology]
+            dec_topo = TOPOLOGIES[point.decode_pool.topology]
+            pre_par = pool_to_parallel(pre_pool)
+            dec_par = pool_to_parallel(point.decode_pool)
+            pre_pp_part = pre_pool.pp_layer_partition
+            b_cap = point.decode_pool.resident_batch_cap
+            assert b_cap is not None
+            assert b_cap >= 1
+            pre_ttft_ms = bound_ttft_ms(
+                geometry,
+                dtypes,
+                chip_base,
+                disagg_scen,
+                prefill_par=pre_par,
+                prefill_topo=pre_topo,
+                pp_part=pre_pp_part,
+                activation_model=disagg_plan.activation_model,
+            )
+            assert point.bound_ttft_ms == pytest.approx(pre_ttft_ms, rel=_MATCH_REL_TOL)
+            assert point.bound_ttft_ms <= point.envelope_ttft_ms + _EPS_MS
+            rate_bound = request_rate_bound(
+                geometry,
+                dtypes,
+                chip_base,
+                disagg_scen,
+                prefill_par=pre_par,
+                prefill_topo=pre_topo,
+                decode_par=dec_par,
+                decode_topo=dec_topo,
+                replica_batch_cap=b_cap,
+                concurrency=point.concurrency,
+                prefill_instances=pre_pool.instances,
+                decode_instances=point.decode_pool.instances,
+                spec_k=disagg_plan.spec_k,
+                activation_model=disagg_plan.activation_model,
+                pp_part=pre_pp_part,
+            )
+            expected_floor = floor_throughput_per_chip(
+                geometry,
+                dtypes,
+                chip_base,
+                disagg_scen,
+                prefill_par=pre_par,
+                prefill_topo=pre_topo,
+                decode_par=dec_par,
+                decode_topo=dec_topo,
+                replica_batch_cap=b_cap,
+                concurrency=point.concurrency,
+                prefill_instances=pre_pool.instances,
+                decode_instances=point.decode_pool.instances,
+                spec_k=disagg_plan.spec_k,
+                activation_model=disagg_plan.activation_model,
+                total_chips=point.total_chips,
+                pp_part=pre_pp_part,
+            )
+            assert expected_floor <= point.floor_throughput_per_chip + _EPS_TPUT
+            x_rate = (
+                point.token_throughput_per_chip
+                * float(point.total_chips)
+                / float(disagg_scen.isl + disagg_scen.osl)
+            )
+            assert x_rate <= rate_bound + _EPS_TPUT
+    assert pp_candidates_checked >= 1
+
+
 def test_bound_ordering_holds_over_generated_inputs() -> None:
     """Verify deterministic step-ordering and strict-bucket bounds across configs."""
     cfgs = tuple(load_locked_config(fname) for fname in LOCKED_FIXTURE_FILES)
@@ -1168,6 +1284,7 @@ def test_bound_ordering_holds_over_generated_inputs() -> None:
         assert (
             max(hbm_s, mm_s, vec_s, coll_s) <= floor_result.resource_bound_s + _EPS_TOL
         )
+    _check_disagg_pp_part_invariants(models, chip_base)
 
 
 @pytest.mark.parametrize(

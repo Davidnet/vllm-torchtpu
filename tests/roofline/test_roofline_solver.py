@@ -23,12 +23,9 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-if TYPE_CHECKING:
-    from collections.abc import Callable
-    from pathlib import Path
-
 import vllm_torchtpu.roofline as rf
 from tests.roofline.conftest import (
+    FIXTURES_DIR,
     LOCKED_FIXTURE_FILES,
     load_locked_bundle,
     load_locked_config,
@@ -48,7 +45,7 @@ from vllm_torchtpu.roofline import (
     cli,
     hbm_footprint_per_core_bytes,
 )
-from vllm_torchtpu.roofline.constants import UNIT_GIGA
+from vllm_torchtpu.roofline.constants import UNIT_GIBI, UNIT_GIGA
 from vllm_torchtpu.roofline.geometry import _from_hf_config_dry_run
 from vllm_torchtpu.roofline.memory import (
     compute_w_attn,
@@ -65,6 +62,10 @@ from vllm_torchtpu.roofline.solver import (
     _SolveContext,
     is_valid_gdn_degree,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from pathlib import Path
 
 
 def _check_mixed_prefill_dp2(chip: rf.ChipSpec) -> None:
@@ -2253,3 +2254,689 @@ def test_disagg_point_records_decode_effective_prefix_hit_rate() -> None:
         == pytest.approx(pt.effective_prefix_hit_rate, abs=1e-9)
         for pt in mixed_plan.candidates
     )
+
+
+def _hybrid_layer_config(
+    fixture_name: str,
+    layer_types: list[str],
+) -> dict[str, object]:
+    """Derive a small hybrid layer-type variant from a locked HF checkpoint."""
+    base_cfg = load_locked_config(fixture_name)
+    raw_text = base_cfg["text_config"]
+    assert isinstance(raw_text, dict)
+    text_cfg = dict(raw_text)
+    text_cfg.pop("full_attention_interval", None)
+    text_cfg["num_hidden_layers"] = len(layer_types)
+    text_cfg["layer_types"] = layer_types
+    return {**base_cfg, "text_config": text_cfg}
+
+
+def _pair_shape_key(pt: rf.ParetoPoint) -> tuple[object, ...]:
+    """Return layout key matching prefill and decode pools across chip specs."""
+    p_pool = pt.prefill_pool
+    d_pool = pt.decode_pool
+    pre_key: tuple[object, ...] | None = (
+        (
+            p_pool.tp,
+            p_pool.ep,
+            p_pool.pp,
+            p_pool.pcp,
+            p_pool.kv_split,
+            p_pool.moe_dispatch,
+        )
+        if p_pool is not None
+        else None
+    )
+    return (
+        pre_key,
+        (
+            d_pool.tp,
+            d_pool.ep,
+            d_pool.pp,
+            d_pool.pcp,
+            d_pool.kv_split,
+            d_pool.moe_dispatch,
+        ),
+    )
+
+
+def test_uneven_pp_scales_hybrid_kv_by_exact_stage_attention_layers() -> None:
+    """Uneven PP hybrid KV uses exact stage full-attention layers, not layer ratio."""
+    asym_cfg = _hybrid_layer_config(
+        "qwen3_5_397b_fp8.json",
+        ["linear_attention"] * 6 + ["full_attention"] * 2,
+    )
+    geometry = rf.from_hf_config(asym_cfg)
+    dtypes = rf.dtypes_from_hf_config(asym_cfg)
+    par_pp2 = rf.Parallel(tp=1, pp=2, moe="tp_slice", ranks_per_chip=2)
+    lin_stage, fix_stage = rf.pp_stage_kv_parts(
+        geometry, dtypes, par_pp2, ((7, 1), 4096), chip=rf.CHIPS["tpu7x"]
+    )
+    lin_even, _ = rf.kv_bytes_per_core_parts(
+        geometry, dtypes, par_pp2, 4096, chip=rf.CHIPS["tpu7x"]
+    )
+    assert lin_stage == pytest.approx(lin_even, rel=1e-9)
+    assert fix_stage == 0.0
+    skewed_cfg = _hybrid_layer_config(
+        "qwen3_5_397b_fp8.json",
+        ["full_attention"] * 2 + ["linear_attention"] * 6,
+    )
+    skewed_geom = rf.from_hf_config(skewed_cfg)
+    lin_skewed, _ = rf.pp_stage_kv_parts(
+        skewed_geom, dtypes, par_pp2, ((3, 5), 4096), chip=rf.CHIPS["tpu7x"]
+    )
+    assert lin_skewed == pytest.approx(2.0 * lin_even, rel=1e-9)
+
+
+@pytest.mark.parametrize("fixture_name", list(LOCKED_FIXTURE_FILES))
+def test_disagg_dcn_and_pcie_offload_affect_ttft_on_locked_fixtures(
+    fixture_name: str,
+) -> None:
+    """Verify DCN bandwidth and host PCIe offload affect disagg and mixed TTFT."""
+    bundle = load_locked_bundle(fixture_name)
+    geometry = bundle.geometry
+    dtypes = bundle.dtypes
+    chip = rf.CHIPS["tpu7x"]
+    fast_pcie, custom_topos = rf.load_chip_spec(
+        {
+            "schema_version": rf.constants.CHIP_SPEC_SCHEMA,
+            "provenance": "public_spec",
+            "name": "fast_pcie_test",
+            "base": "tpu7x",
+            "pcie_bw": 64.0e9,
+            "topologies": [{"name": "2x2x1", "chip_axes": [2, 2, 1]}],
+        }
+    )
+    slow_pcie, _ = rf.load_chip_spec(
+        {
+            "schema_version": rf.constants.CHIP_SPEC_SCHEMA,
+            "provenance": "public_spec",
+            "name": "slow_pcie_test",
+            "base": "tpu7x",
+            "pcie_bw": 2.0e9,
+            "topologies": [{"name": "2x2x1", "chip_axes": [2, 2, 1]}],
+        }
+    )
+    topo = custom_topos["2x2x1"]
+    scen_off = rf.TrafficScenario(
+        name="offload-pcie-mixed-and-disagg",
+        isl=32768,
+        osl=256,
+        prefix_hit_rate=0.95,
+        accept_len=1.0,
+        think_time_s=0.0,
+        concurrencies=(128,),
+        kv_working_set_turns=40.0,
+        kv_offload_gb=128.0,
+    )
+    plan_fast = rf.solve_serving_plan(
+        geometry,
+        dtypes,
+        fast_pcie,
+        scen_off,
+        SolveOptions(mode="mixed", max_chips=4, topologies=(topo,)),
+    )
+    plan_slow_pcie = rf.solve_serving_plan(
+        geometry,
+        dtypes,
+        slow_pcie,
+        scen_off,
+        SolveOptions(mode="mixed", max_chips=4, topologies=(topo,)),
+    )
+    assert plan_fast.recommended is not None
+    slow_mixed_by_key = {_pair_shape_key(pt): pt for pt in plan_slow_pcie.candidates}
+    assert any(
+        _pair_shape_key(pt) in slow_mixed_by_key
+        and slow_mixed_by_key[_pair_shape_key(pt)].est_ttft_ms > pt.est_ttft_ms
+        for pt in plan_fast.candidates
+    )
+
+    disagg_off_opts = SolveOptions(
+        mode="disagg",
+        max_chips=8,
+        topologies=(topo,),
+        prefill_topology="2x2x1",
+        decode_topology="2x2x1",
+        pd_ratio=(1, 1),
+        include_pairs=True,
+    )
+    disagg_fast_pcie = rf.solve_serving_plan(
+        geometry, dtypes, fast_pcie, scen_off, disagg_off_opts
+    )
+    disagg_slow_pcie = rf.solve_serving_plan(
+        geometry, dtypes, slow_pcie, scen_off, disagg_off_opts
+    )
+    assert disagg_fast_pcie.recommended is not None
+    slow_disagg_by_key = {_pair_shape_key(pt): pt for pt in disagg_slow_pcie.candidates}
+    slow_disagg_match = slow_disagg_by_key[
+        _pair_shape_key(disagg_fast_pcie.recommended)
+    ]
+    assert slow_disagg_match.est_ttft_ms > disagg_fast_pcie.recommended.est_ttft_ms
+
+    # Single-request concurrency isolates DCN KV migration from MLA/MSA queueing.
+    scen_dcn = rf.TrafficScenario(
+        name="fixture-dcn",
+        isl=8192,
+        osl=256,
+        prefix_hit_rate=0.0,
+        accept_len=1.0,
+        think_time_s=0.0,
+        concurrencies=(1,),
+        kv_working_set_turns=1.0,
+    )
+    topo_tpu = rf.TOPOLOGIES["2x2x1"]
+    disagg_dcn_opts = SolveOptions(
+        mode="disagg",
+        max_chips=8,
+        topologies=(topo_tpu,),
+        prefill_topology="2x2x1",
+        decode_topology="2x2x1",
+        pd_ratio=(1, 1),
+        include_pairs=True,
+    )
+    disagg_fast = rf.solve_serving_plan(
+        geometry, dtypes, chip, scen_dcn, disagg_dcn_opts
+    )
+    disagg_slow_dcn = rf.solve_serving_plan(
+        geometry,
+        dtypes,
+        dc_replace(chip, dcn_bw=1.0e9),
+        scen_dcn,
+        disagg_dcn_opts,
+    )
+    assert disagg_fast.recommended is not None
+    slow_dcn_by_key = {_pair_shape_key(pt): pt for pt in disagg_slow_dcn.candidates}
+    slow_dcn_match = slow_dcn_by_key[_pair_shape_key(disagg_fast.recommended)]
+    assert slow_dcn_match.est_ttft_ms > disagg_fast.recommended.est_ttft_ms
+
+
+def test_stage_signature_distinguishes_swapped_hybrid_pairings_and_ple() -> None:
+    """Verify uneven PP pricing distinguishes swapped pairings and PLE placement."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    chip = rf.CHIPS["tpu7x"]
+    topo = rf.TOPOLOGIES["2x2x1"]
+    geom_base = dc_replace(
+        bundle.geometry,
+        num_layers=4,
+        layer_types=(
+            "full_attention",
+            "linear_attention",
+            "linear_attention",
+            "full_attention",
+        ),
+        ffn_kinds=("moe", "dense", "moe", "dense"),
+        n_moe_layers=2,
+        n_dense_layers=2,
+        ple_dim=256,
+        ple_layer_ids=(0, 1),
+    )
+    geom_split_ple = dc_replace(geom_base, ple_layer_ids=(0, 3))
+    geom_no_ple = dc_replace(geom_base, ple_dim=0, ple_layer_ids=())
+    geom_swapped = dc_replace(
+        geom_no_ple,
+        layer_types=(
+            "full_attention",
+            "full_attention",
+            "linear_attention",
+            "linear_attention",
+        ),
+        ffn_kinds=("dense", "dense", "moe", "moe"),
+    )
+    geom_swapped_rev = dc_replace(
+        geom_swapped,
+        layer_types=(
+            "linear_attention",
+            "linear_attention",
+            "full_attention",
+            "full_attention",
+        ),
+    )
+    par_pp2 = rf.Parallel(
+        tp=4, pp=2, ep=4, moe="ep", ranks_per_chip=topo.cores_per_chip
+    )
+    shape = rf.StepShape(batch=0, rows_per_seq=0, prefill_tokens=2048)
+    opts = FloorOptions(dtypes=bundle.dtypes, topology=topo)
+    sf_base = rf.scale_pp_stage_floor(
+        geom_base, chip, par_pp2, (shape, opts), (2, 2), reduce="max"
+    )
+    sf_split_ple = rf.scale_pp_stage_floor(
+        geom_split_ple, chip, par_pp2, (shape, opts), (2, 2), reduce="max"
+    )
+    sf_no_ple = rf.scale_pp_stage_floor(
+        geom_no_ple, chip, par_pp2, (shape, opts), (2, 2), reduce="max"
+    )
+    assert sf_base.serial_estimate_s > sf_split_ple.serial_estimate_s
+    assert sf_split_ple.serial_estimate_s > sf_no_ple.serial_estimate_s
+
+    sf_head_only = rf.scale_pp_stage_floor(
+        geom_swapped, chip, par_pp2, (shape, opts), (2, 2), reduce="max"
+    )
+    sf_rev = rf.scale_pp_stage_floor(
+        geom_swapped_rev, chip, par_pp2, (shape, opts), (2, 2), reduce="max"
+    )
+    assert sf_head_only.serial_estimate_s != pytest.approx(
+        sf_rev.serial_estimate_s, rel=1e-9
+    )
+
+
+@pytest.mark.parametrize("fixture_name", list(LOCKED_FIXTURE_FILES))
+def test_uneven_pp_decode_sum_and_max_bounds_and_last_stage_handoff(
+    fixture_name: str,
+) -> None:
+    """Verify uneven PP decode uses sum/max stage floors and skips last-stage P2P."""
+    bundle = load_locked_bundle(fixture_name)
+    geometry = bundle.geometry
+    dtypes = bundle.dtypes
+    chip = rf.CHIPS["tpu7x"]
+    topo = rf.TOPOLOGIES["2x2x2"]
+    pp_part = (
+        geometry.num_layers // 2 + 2,
+        geometry.num_layers - (geometry.num_layers // 2 + 2),
+    )
+    par_pp2 = rf.Parallel(
+        tp=4, pp=2, ep=4, moe="ep", ranks_per_chip=topo.cores_per_chip
+    )
+    opts = FloorOptions(dtypes=dtypes, topology=topo)
+    shape_b1 = rf.StepShape(batch=1, context=2176)
+    shape_b4 = rf.StepShape(batch=4, context=2176)
+    sf_sum_b2 = rf.scale_pp_stage_floor(
+        geometry,
+        chip,
+        par_pp2,
+        (rf.StepShape(batch=2, context=2176), opts),
+        pp_part,
+        reduce="sum",
+    )
+    sf_max_b4 = rf.scale_pp_stage_floor(
+        geometry, chip, par_pp2, (shape_b4, opts), pp_part, reduce="max"
+    )
+    sf_sum_b1 = rf.scale_pp_stage_floor(
+        geometry, chip, par_pp2, (shape_b1, opts), pp_part, reduce="sum"
+    )
+    assert sf_sum_b1.hard_floor_s > sf_max_b4.hard_floor_s / 2.0
+    assert sf_sum_b2.serial_estimate_s > sf_max_b4.serial_estimate_s
+
+    # Last stage sends no activation tensor across PP handoff.
+    stage_shape = rf.StepShape(batch=0, rows_per_seq=0, prefill_tokens=4096)
+    last_heavy_part = (1, geometry.num_layers - 1)
+    sf_last_heavy = rf.scale_pp_stage_floor(
+        geometry, chip, par_pp2, (stage_shape, opts), last_heavy_part, reduce="max"
+    )
+    assert not any(mod.name == "pp_p2p" for mod in sf_last_heavy.modules)
+
+
+def _assert_gibi_capacity_delta(
+    geometry: rf.geometry.ModelGeometry,
+    dtypes: rf.Dtypes,
+    chip: rf.ChipSpec,
+    topo: rf.SliceTopology,
+) -> None:
+    """Assert 64 GiB offload increases token capacity using UNIT_GIBI, not UNIT_GIGA."""
+    scen_base = rf.TrafficScenario(
+        name="offload-gibi-base",
+        isl=4096,
+        osl=128,
+        prefix_hit_rate=0.5,
+        accept_len=1.0,
+        think_time_s=0.0,
+        concurrencies=(4,),
+        kv_working_set_turns=1.0,
+        kv_offload_gb=0.0,
+    )
+    offload_gb = 64.0
+    scen_off = dc_replace(scen_base, name="offload-gibi-64", kv_offload_gb=offload_gb)
+    mixed_opts = SolveOptions(mode="mixed", max_chips=4, topologies=(topo,))
+    plan_base = rf.solve_serving_plan(geometry, dtypes, chip, scen_base, mixed_opts)
+    plan_off = rf.solve_serving_plan(geometry, dtypes, chip, scen_off, mixed_opts)
+    base_pp1_by_key = {
+        _pair_shape_key(pt): pt
+        for pt in plan_base.candidates
+        if pt.decode_pool.pp == 1 and pt.kv_cache_capacity_tokens is not None
+    }
+    off_pp1_by_key = {
+        _pair_shape_key(pt): pt
+        for pt in plan_off.candidates
+        if pt.decode_pool.pp == 1 and pt.kv_cache_capacity_tokens is not None
+    }
+    matched_pp1 = sorted(set(base_pp1_by_key) & set(off_pp1_by_key), key=str)
+    assert matched_pp1
+    pt_base = base_pp1_by_key[matched_pp1[0]]
+    pt_off = off_pp1_by_key[matched_pp1[0]]
+    assert pt_base.kv_cache_capacity_tokens is not None
+    assert pt_off.kv_cache_capacity_tokens is not None
+    par_pp1 = pool_to_parallel(pt_base.decode_pool)
+    kv_per_tok, _ = rf.kv_bytes_per_core_parts(
+        geometry,
+        dtypes,
+        par_pp1,
+        scen_base.isl + scen_base.osl,
+        physical=False,
+        chip=chip,
+    )
+    expected_gibi_delta = (offload_gb * UNIT_GIBI / float(topo.num_cores)) / kv_per_tok
+    expected_giga_delta = (offload_gb * UNIT_GIGA / float(topo.num_cores)) / kv_per_tok
+    actual_delta = float(
+        pt_off.kv_cache_capacity_tokens - pt_base.kv_cache_capacity_tokens
+    )
+    token_round_tol = 2.0
+    assert abs(actual_delta - expected_gibi_delta) <= token_round_tol
+    assert abs(actual_delta - expected_giga_delta) > 0.05 * expected_gibi_delta
+
+
+def _assert_dp_pcie_offload_scaling(
+    geometry: rf.geometry.ModelGeometry,
+    dtypes: rf.Dtypes,
+    chip: rf.ChipSpec,
+    topo: rf.SliceTopology,
+) -> None:
+    """Assert dp=2 prefill PCIe offload preserves per-chip throughput vs dp=1."""
+    slow_pcie_chip = dc_replace(chip, pcie_bw=4.0e9, dcn_bw=1.0e15)
+    scen_dp1 = rf.TrafficScenario(
+        name="offload-dp1",
+        isl=16384,
+        osl=256,
+        prefix_hit_rate=0.95,
+        accept_len=1.0,
+        think_time_s=0.0,
+        concurrencies=(64,),
+        kv_working_set_turns=20.0,
+        kv_offload_gb=128.0,
+    )
+    scen_dp2 = dc_replace(
+        scen_dp1, name="offload-dp2", concurrencies=(128,), kv_offload_gb=256.0
+    )
+    plan_dp1 = rf.solve_serving_plan(
+        geometry,
+        dtypes,
+        slow_pcie_chip,
+        scen_dp1,
+        SolveOptions(
+            mode="disagg",
+            max_chips=8,
+            topologies=(topo,),
+            prefill_topology="2x2x1",
+            decode_topology="2x2x1",
+            pd_ratio=(1, 1),
+            include_pairs=True,
+        ),
+    )
+    topo_2 = rf.TOPOLOGIES["2x2x2"]
+    plan_dp2 = rf.solve_serving_plan(
+        geometry,
+        dtypes,
+        slow_pcie_chip,
+        scen_dp2,
+        SolveOptions(
+            mode="disagg",
+            max_chips=16,
+            topologies=(topo_2,),
+            prefill_topology="2x2x2",
+            decode_topology="2x2x2",
+            pd_ratio=(1, 1),
+            include_pairs=True,
+        ),
+    )
+    map_dp1 = {
+        _pair_shape_key(pt): pt
+        for pt in plan_dp1.candidates
+        if pt.prefill_pool is not None
+        and pt.prefill_pool.dp == 1
+        and pt.prefill_pool.pp == 1
+        and pt.decode_pool.dp == 1
+        and pt.decode_pool.pp == 1
+    }
+    dp_two = 2
+    map_dp2 = {
+        _pair_shape_key(pt): pt
+        for pt in plan_dp2.candidates
+        if pt.prefill_pool is not None
+        and pt.prefill_pool.dp == dp_two
+        and pt.prefill_pool.pp == 1
+        and pt.decode_pool.dp == dp_two
+        and pt.decode_pool.pp == 1
+    }
+    common_keys = sorted(set(map_dp1) & set(map_dp2), key=str)
+    assert common_keys
+    sample_key = common_keys[0]
+    cand_dp1 = map_dp1[sample_key]
+    cand_dp2 = map_dp2[sample_key]
+    assert cand_dp2.token_throughput_per_chip == pytest.approx(
+        cand_dp1.token_throughput_per_chip, rel=1e-5
+    )
+
+
+@pytest.mark.parametrize("fixture_name", list(LOCKED_FIXTURE_FILES))
+def test_offload_gibi_unit_consistency_dp_pcie_scaling_and_negative_rejection(
+    fixture_name: str,
+) -> None:
+    """Verify UNIT_GIBI parity across pools, dp PCIe scaling, and invalid offload."""
+    bundle = load_locked_bundle(fixture_name)
+    geometry = bundle.geometry
+    dtypes = bundle.dtypes
+    chip = rf.CHIPS["tpu7x"]
+    topo = rf.TOPOLOGIES["2x2x1"]
+
+    for bad_gb in (-1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="kv_offload_gb"):
+            rf.TrafficScenario(
+                name="bad-offload",
+                isl=4096,
+                osl=128,
+                prefix_hit_rate=0.5,
+                accept_len=1.0,
+                think_time_s=0.0,
+                concurrencies=(4,),
+                kv_working_set_turns=1.0,
+                kv_offload_gb=bad_gb,
+            )
+
+    _assert_gibi_capacity_delta(geometry, dtypes, chip, topo)
+
+    scenario = rf.TrafficScenario(
+        name="offload-gibi-check",
+        isl=16384,
+        osl=256,
+        prefix_hit_rate=0.95,
+        accept_len=1.0,
+        think_time_s=0.0,
+        concurrencies=(32,),
+        kv_working_set_turns=20.0,
+        kv_offload_gb=128.0,
+    )
+    disagg_plan = rf.solve_serving_plan(
+        geometry,
+        dtypes,
+        chip,
+        scenario,
+        SolveOptions(
+            mode="disagg",
+            max_chips=8,
+            topologies=(topo,),
+            prefill_topology="2x2x1",
+            decode_topology="2x2x1",
+            pd_ratio=(1, 1),
+            include_pairs=True,
+        ),
+    )
+    assert disagg_plan.decode_pools
+    assert all(
+        rec.pool.kv_offload_gb == pytest.approx(128.0)
+        for rec in disagg_plan.decode_pools
+    )
+    assert disagg_plan.candidates
+    assert all(
+        pt.decode_pool.kv_offload_gb == pytest.approx(128.0)
+        for pt in disagg_plan.candidates
+    )
+    _assert_dp_pcie_offload_scaling(geometry, dtypes, chip, topo)
+
+
+def test_swa_only_pcie_offload_charges_nonzero_read_latency() -> None:
+    """Verify SWA-only models with spilled KV pay nonzero PCIe read time."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    swa_geom = dc_replace(
+        bundle.geometry,
+        num_layers=8,
+        layer_types=("sliding_attention",) * 8,
+        sliding_window=1024,
+        ffn_kinds=("dense",) * 8,
+        n_moe_layers=0,
+        n_dense_layers=8,
+    )
+    chip = rf.CHIPS["tpu7x"]
+    topo = rf.TOPOLOGIES["2x2x1"]
+    scenario = rf.TrafficScenario(
+        name="swa-offload",
+        isl=4096,
+        osl=128,
+        prefix_hit_rate=0.95,
+        accept_len=1.0,
+        think_time_s=0.0,
+        concurrencies=(256,),
+        kv_working_set_turns=50.0,
+        kv_offload_gb=128.0,
+    )
+    # Use a constrained HBM budget so SWA fixed-window KV spills to host offload.
+    small_hbm = dc_replace(chip, hbm_bytes=int(4.0 * float(UNIT_GIGA)))
+    plan_fast = rf.solve_serving_plan(
+        swa_geom,
+        bundle.dtypes,
+        dc_replace(small_hbm, pcie_bw=64.0e9),
+        scenario,
+        SolveOptions(mode="mixed", max_chips=4, topologies=(topo,), hbm_reserve_gb=0.0),
+    )
+    plan_slow = rf.solve_serving_plan(
+        swa_geom,
+        bundle.dtypes,
+        dc_replace(small_hbm, pcie_bw=1.0e9),
+        scenario,
+        SolveOptions(mode="mixed", max_chips=4, topologies=(topo,), hbm_reserve_gb=0.0),
+    )
+    assert plan_fast.recommended is not None
+    assert plan_slow.recommended is not None
+    assert plan_slow.recommended.est_ttft_ms > plan_fast.recommended.est_ttft_ms
+
+
+def test_pp_partition_replicates_tied_embeddings_on_last_stage() -> None:
+    """Verify tied embeddings are charged on both first and last stage when pp > 1."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    tied_geom = dc_replace(
+        bundle.geometry,
+        num_layers=4,
+        layer_types=("full_attention",) * 4,
+        ffn_kinds=("dense",) * 4,
+        n_moe_layers=0,
+        n_dense_layers=4,
+        tie_word_embeddings=True,
+        mtp_layers=0,
+    )
+    untied_geom = dc_replace(tied_geom, tie_word_embeddings=False)
+    double_vocab_geom = dc_replace(tied_geom, vocab=tied_geom.vocab * 2)
+    par2 = rf.Parallel(tp=4, pp=2, ep=4, moe="ep", ranks_per_chip=2)
+    chip = rf.CHIPS["tpu7x"]
+    part_tied, peak_tied, last_tied, ok_tied = rf.pp_stage_breakdowns(
+        tied_geom, bundle.dtypes, par2, (1024, 1), chip=chip
+    )
+    part_untied, peak_untied, last_untied, ok_untied = rf.pp_stage_breakdowns(
+        untied_geom, bundle.dtypes, par2, (1024, 1), chip=chip
+    )
+    part_2v, peak_2v, last_2v, ok_2v = rf.pp_stage_breakdowns(
+        double_vocab_geom, bundle.dtypes, par2, (1024, 1), chip=chip
+    )
+    assert ok_tied
+    assert ok_untied
+    assert ok_2v
+    assert part_tied == (2, 2)
+    assert part_untied == (2, 2)
+    assert part_2v == (2, 2)
+    assert last_tied == pytest.approx(last_untied, rel=1e-9)
+    assert peak_tied.weights == pytest.approx(peak_untied.weights, rel=1e-9)
+    assert last_2v > last_tied
+    assert (last_2v - last_tied) == pytest.approx(
+        peak_2v.weights - peak_tied.weights, rel=1e-9
+    )
+
+
+def test_dcn_cli_override_updates_host_gbit_and_provenance(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify --dcn-gbit-per-s updates host rate, rejects 0, and sets provenance."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    base_chip = rf.CHIPS["tpu7x"]
+    model_path = str(FIXTURES_DIR / "qwen3_5_397b_fp8.json")
+    rc_bad = cli.main(
+        [
+            "solve",
+            "--model",
+            model_path,
+            "--example-scenario",
+            "chat-8k1k",
+            "--max-chips",
+            "4",
+            "--dcn-gbit-per-s",
+            "0",
+        ]
+    )
+    assert rc_bad == _EXPECTED_TWO_INSTANCES
+    err_out = capsys.readouterr().err
+    assert "--dcn-gbit-per-s" in err_out
+
+    payload = run_cli_json(
+        capsys,
+        [
+            "solve",
+            "--model",
+            model_path,
+            "--example-scenario",
+            "chat-8k1k",
+            "--chip",
+            "tpu7x",
+            "--max-chips",
+            "4",
+            "--dcn-gbit-per-s",
+            "200",
+            "--kv-offload-gb",
+            "64",
+            "--json",
+        ],
+    )
+    assert payload["chip_spec"]["dcn_bw_overridden"] is True
+    assert payload["chip_spec"]["dcn_host_gbit_per_s"] == pytest.approx(
+        200.0 * float(base_chip.chips_per_host)
+    )
+    supplied = {
+        entry["flag"]: entry for entry in payload["provenance"]["supplied_values"]
+    }
+    assert "--kv-offload-gb" in supplied
+    assert supplied["--kv-offload-gb"]["value"] == pytest.approx(64.0)
+    assert "--dcn-gbit-per-s" in supplied
+    assert supplied["--dcn-gbit-per-s"]["value"] == pytest.approx(200.0)
+
+    # Custom chip spec with altered dcn_bw (no CLI flag) must not report CLI override.
+    custom_chip = dc_replace(base_chip, dcn_bw=base_chip.dcn_bw * 0.5)
+    assert custom_chip.dcn_bw_overridden is False
+    scen = rf.TrafficScenario(
+        name="prov-dcn-offload",
+        isl=4096,
+        osl=128,
+        prefix_hit_rate=0.5,
+        accept_len=1.0,
+        think_time_s=0.0,
+        concurrencies=(8,),
+        kv_working_set_turns=1.0,
+        kv_offload_gb=64.0,
+    )
+    plan_res = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        custom_chip,
+        scen,
+        SolveOptions(mode="mixed", max_chips=4, topologies=(rf.TOPOLOGIES["2x2x1"],)),
+    )
+    custom_payload = rf.build_solve_payload(
+        plan_res, chip=custom_chip, dtypes=bundle.dtypes
+    )
+    custom_flags = {
+        entry["flag"] for entry in custom_payload["provenance"]["supplied_values"]
+    }
+    assert "--dcn-gbit-per-s" not in custom_flags
