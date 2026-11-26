@@ -462,13 +462,8 @@ def test_cli_chip_spec_hf_overrides_clean_error_and_dtype_label_preservation(
 
     # Partial CLI override preserves untouched NVFP4 expert dtype label via replace().
     nvfp4_cfg = json.loads(nvfp4_path.read_text())
-    parsed = argparse.Namespace(
-        weight_dtype=None,
-        expert_weight_dtype=None,
-        aux_dtype=None,
-        kv_dtype="bf16",
-        state_dtype=None,
-        act=None,
+    parsed = cli.build_parser().parse_args(
+        ["plan", "--config", str(nvfp4_path), "--tp", "8", "--kv-dtype", "bf16"]
     )
     dt_resolved = cli.resolve_dtypes_from_args(parsed, nvfp4_cfg)
     assert dt_resolved.w_expert_dtype == "nvfp4"
@@ -638,13 +633,8 @@ def test_cli_ici_bw_override_and_custom_chip_spec_topologies(
 @pytest.mark.parametrize("act_flag", ("a4", "fp4", "nvfp4"))
 def test_cli_act_flag_accepts_four_bit_aliases(act_flag: str) -> None:
     """Verify --act accepts a4, fp4, and nvfp4 and normalizes them to a4."""
-    parsed = argparse.Namespace(
-        weight_dtype=None,
-        expert_weight_dtype=None,
-        aux_dtype=None,
-        kv_dtype=None,
-        state_dtype=None,
-        act=act_flag,
+    parsed = cli.build_parser().parse_args(
+        ["solve", "--config", "unused.json", "--max-chips", "4", "--act", act_flag]
     )
     resolved = cli.resolve_dtypes_from_args(
         parsed, load_locked_config("qwen3_5_397b_fp8.json")
@@ -1156,8 +1146,8 @@ def test_cli_solve_mixed_instances_text_and_reference_top_k(
     ]
     assert cli.main([*base_argv, "--top-k", "30"]) == 0
     table_text = capsys.readouterr().out
-    assert "1x2x2x1(" in table_text
-    assert "2x2x2x1(" in table_text
+    assert "2x2x1 " in table_text
+    assert "2x 2x2x1 " in table_text
 
     assert cli.main([*base_argv, "--top-k", "10", "--json"]) == 0
     full_payload = json.loads(capsys.readouterr().out)
@@ -1246,3 +1236,270 @@ def test_cli_solve_mixed_instances_text_and_reference_top_k(
     conc1_payload = json.loads(capsys.readouterr().out)
     assert conc1_payload["reference"]["found"] is False
     assert "exceeds max concurrency 1" in conc1_payload["reference"]["rejected_by"]
+
+
+def test_every_cli_flag_has_help() -> None:
+    """Verify every registered CLI flag carries non-empty help text."""
+    parser = cli.build_parser()
+    options = _iter_subcommand_options(parser)
+    assert options
+    subcommands = {cmd for cmd, _, _ in options if cmd != "root"}
+    assert subcommands == {"solve", "ceiling", "plan", "explain", "inspect"}
+    for cmd, opt_strings, help_text in options:
+        assert help_text, f"{cmd} {opt_strings} missing help text"
+
+
+def test_cli_assumptions_text_output(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify --assumptions text output prints aligned catalog and solver tables."""
+    assumptions_exit_code = cli.main(["--assumptions"])
+    assert assumptions_exit_code == 0
+    assump_out = capsys.readouterr().out
+    assert "Constants catalog for chip=tpu7x" in assump_out
+    assert "Solver assumptions:" in assump_out
+    assert "hbm_bytes" in assump_out
+    assert "bf16_flops" in assump_out
+    assert "hbm_bw" in assump_out
+    lines = assump_out.splitlines()
+    catalog_header = next(line for line in lines if line.startswith("name "))
+    hbm_row = next(line for line in lines if line.startswith("hbm_bytes "))
+    assert catalog_header.index("source") == hbm_row.index(
+        "tpu7x (jax_tpu_info): per-core HBM capacity"
+    )
+
+
+def test_cli_solve_mixed_ascii_ordered_output(
+    locked_config_path: Callable[[str], Path],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify solve mixed mode emits aligned ASCII table and ordered summary."""
+    config_path = locked_config_path("qwen3_5_397b_fp8.json")
+    solve_exit_code = cli.main(
+        [
+            "solve",
+            "--config",
+            str(config_path),
+            "--mode",
+            "mixed",
+            "--max-chips",
+            "4",
+            "--isl",
+            "4096",
+            "--osl",
+            "512",
+            "--prefix-hit-rate",
+            "0.0",
+            "--accept-len",
+            "1.0",
+            "--concurrency",
+            "16",
+            "--top-k",
+            "3",
+        ]
+    )
+    assert solve_exit_code == 0
+    out = capsys.readouterr().out
+    assert "bound_tpot_ms" in out
+    assert "# Ordered Candidates by Concurrency" in out
+    assert "# c=16:" in out
+    assert "#   #1 " in out
+    assert "#   #3 " in out
+    assert "#   #4 " not in out
+    assert "skyline" not in out.lower()
+
+
+_TOP_K_TWO = 2
+
+
+def test_cli_ceiling_disagg_pairs_sort_and_top_k(
+    locked_config_path: Callable[[str], Path],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify ceiling disagg honors --sort-by, --pairs, and --top-k."""
+    config_path = locked_config_path("qwen3_5_397b_fp8.json")
+    ceiling_exit_code = cli.main(
+        [
+            "ceiling",
+            "--config",
+            str(config_path),
+            "--mode",
+            "disagg",
+            "--max-chips",
+            "8",
+            "--isl",
+            "4096",
+            "--osl",
+            "256",
+            "--prefix-hit-rate",
+            "0.0",
+            "--accept-len",
+            "1.0",
+            "--concurrency",
+            "8",
+            "--sort-by",
+            "interactivity",
+            "--pairs",
+            "--top-k",
+            str(_TOP_K_TWO),
+            "--json",
+        ]
+    )
+    assert ceiling_exit_code == 0
+    ceil_rows = json.loads(capsys.readouterr().out)
+    assert 1 <= len(ceil_rows) <= _TOP_K_TWO
+
+
+def test_cli_solve_pool_only_disagg_top_k_and_reference(
+    locked_config_path: Callable[[str], Path],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify pool-only disagg text honors --top-k and prints reference summary."""
+    config_path = locked_config_path("qwen3_5_397b_fp8.json")
+    pool_exit_code = cli.main(
+        [
+            "solve",
+            "--config",
+            str(config_path),
+            "--mode",
+            "disagg",
+            "--max-chips",
+            "8",
+            "--isl",
+            "4096",
+            "--osl",
+            "256",
+            "--prefix-hit-rate",
+            "0.0",
+            "--accept-len",
+            "1.0",
+            "--concurrency",
+            "8",
+            "--top-k",
+            str(_TOP_K_TWO),
+            "--reference-layout",
+            "P: PP8 / D: TP8 x EP8",
+        ]
+    )
+    assert pool_exit_code == 0
+    pool_out = capsys.readouterr().out
+    prefill_rows = [ln for ln in pool_out.splitlines() if ln.startswith("prefill ")]
+    decode_rows = [ln for ln in pool_out.splitlines() if ln.startswith("decode  ")]
+    assert 1 <= len(prefill_rows) <= _TOP_K_TWO
+    assert 1 <= len(decode_rows) <= _TOP_K_TWO
+    assert "reference P: PP8 / D: TP8 x EP8: not found (" in pool_out
+
+
+def test_cli_default_ascii_rank1_matches_json_top_k_and_preserves_a4(
+    locked_config_path: Callable[[str], Path],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify omitted --top-k ASCII rank 1 matches JSON top_k[0] and --act a4 works."""
+    config_path = locked_config_path("qwen3_5_397b_fp8.json")
+    base_argv = [
+        "solve",
+        "--config",
+        str(config_path),
+        "--mode",
+        "mixed",
+        "--max-chips",
+        "4",
+        "--isl",
+        "4096",
+        "--osl",
+        "512",
+        "--prefix-hit-rate",
+        "0.0",
+        "--accept-len",
+        "1.0",
+        "--think-time-s",
+        "0.0",
+        "--concurrency",
+        "1,64",
+        "--act-dtype",
+        "a4",
+    ]
+    assert cli.main([*base_argv, "--json"]) == 0
+    json_payload = json.loads(capsys.readouterr().out)
+    assert json_payload["dtypes"]["act"] == "a4"
+    rank1_json = json_payload["top_k"][0]["point"]
+
+    assert cli.main(base_argv) == 0
+    ascii_out = capsys.readouterr().out
+    assert "act=a4" in ascii_out
+    assert "state=bf16 (2B, tpu_serving_bound)" in ascii_out
+    rank1_line = next(
+        line for line in ascii_out.splitlines() if line.lstrip().startswith("1  ")
+    )
+    assert str(rank1_json["concurrency"]) in rank1_line
+    assert f"{rank1_json['token_throughput_per_chip']:.1f}" in rank1_line
+
+    assert cli.main([*base_argv, "--state-dtype", "bf16"]) == 0
+    bf16_out = capsys.readouterr().out
+    assert "state=bf16 (2B, flag)" in bf16_out
+
+
+def test_assumptions_and_pool_table_dynamic_column_alignment(
+    locked_config_path: Callable[[str], Path],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify assumptions and pool-records tables compute column widths from content."""
+    assert cli.main(["--assumptions"]) == 0
+    assumptions_out = capsys.readouterr().out
+    lines = assumptions_out.splitlines()
+    solver_hdr_idx = (
+        next(idx for idx, line in enumerate(lines) if line == "Solver assumptions:") + 1
+    )
+    header = lines[solver_hdr_idx]
+    unit_col = header.index("unit")
+    source_col = header.index("source")
+    desc_col = header.index("description")
+    data_rows = [line for line in lines[solver_hdr_idx + 1 :] if line.strip()]
+    assert data_rows
+    for row in data_rows:
+        assert row[unit_col - 2 : unit_col] == "  "
+        assert row[source_col - 2 : source_col] == "  "
+        assert row[desc_col - 2 : desc_col] == "  "
+        assert row[desc_col] != " "
+
+    cfg_path = locked_config_path("qwen3_5_397b_fp8.json")
+    assert (
+        cli.main(
+            [
+                "solve",
+                "--config",
+                str(cfg_path),
+                "--example-scenario",
+                "chat-8k1k",
+                "--mode",
+                "disagg",
+                "--max-chips",
+                "16",
+                "--concurrency",
+                "16",
+            ]
+        )
+        == 0
+    )
+    pool_out = capsys.readouterr().out
+    pool_lines = pool_out.splitlines()
+    pool_hdr_idx = next(
+        idx
+        for idx, line in enumerate(pool_lines)
+        if line.startswith("role") and "tok_tput_chip" in line
+    )
+    pool_hdr = pool_lines[pool_hdr_idx]
+    tput_end = pool_hdr.index("tok_tput_chip") + len("tok_tput_chip")
+    pool_rows = [
+        line
+        for line in pool_lines[pool_hdr_idx + 1 :]
+        if line.startswith(("prefill ", "decode "))
+    ]
+    assert pool_rows
+    for row in pool_rows:
+        assert len(row) >= tput_end
+        assert row[tput_end : tput_end + 2] == "  "
+
+    assert cli.main(["inspect", "--config", str(cfg_path)]) == 0
+    inspect_out = capsys.readouterr().out
+    assert "geometry: layers=" in inspect_out

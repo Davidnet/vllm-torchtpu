@@ -574,7 +574,7 @@ def _pool_matches_axes(pool: PoolMeshPlan, axes: Mapping[str, int]) -> bool:
     )
 
 
-def _candidate_matches_layout(
+def candidate_matches_layout(
     candidate: ParetoPoint, parsed_layout: Mapping[str, Mapping[str, int]]
 ) -> bool:
     """Check if a candidate matches reference decode and prefill pools."""
@@ -588,7 +588,7 @@ def _candidate_matches_layout(
 
 
 def _pool_axis_key(pool: PoolMeshPlan | None) -> tuple[int, ...] | None:
-    """Return axis-only tuple matching _candidate_matches_layout granularity."""
+    """Return axis-only tuple matching candidate_matches_layout granularity."""
     if pool is None:
         return None
     return (pool.tp, pool.dp, pool.ep, pool.pp, pool.pcp, pool.kv_split)
@@ -740,7 +740,7 @@ def reference_layout_report(
     matching_candidates = [
         candidate
         for candidate in all_searched
-        if _candidate_matches_layout(candidate, parsed_layout)
+        if candidate_matches_layout(candidate, parsed_layout)
     ]
     found = len(matching_candidates) > 0
     diag_point: ParetoPoint | None = None
@@ -755,14 +755,14 @@ def reference_layout_report(
             candidate
             for candidate in plan.candidates
             if candidate.concurrency == best_candidate.concurrency
-            and _candidate_matches_layout(candidate, parsed_layout)
+            and candidate_matches_layout(candidate, parsed_layout)
         ]
         if not matching_same_concurrency:
             matching_same_concurrency = [
                 candidate
                 for candidate in all_searched
                 if candidate.concurrency == best_candidate.concurrency
-                and _candidate_matches_layout(candidate, parsed_layout)
+                and candidate_matches_layout(candidate, parsed_layout)
             ]
         matching_ids = {id(candidate) for candidate in matching_same_concurrency}
         non_matching_by_layout: dict[
