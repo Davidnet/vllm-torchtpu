@@ -1764,3 +1764,30 @@ def test_tradeoff_svg_and_view_note_support_est_and_bound_modes(mode: str) -> No
         assert 'stroke="#2563eb"' in svg
         assert ">Max Est. Tput<" in svg
         assert ">Reference<" in svg
+
+
+def test_report_renders_crossover_banner_when_populated(
+    sample_payload: SolvePayload,
+) -> None:
+    """Envelope card renders Prefix-Hit Regime stat box only when range is populated."""
+    absent_payload: dict[str, object] = copy.deepcopy(dict(sample_payload))
+    absent_payload["winner_prefix_hit_range"] = None
+    absent_payload["prefix_hit_crossover_rate"] = None
+    assert "Prefix-Hit Regime [est]" not in _section(
+        render_html(absent_payload), "physical-envelope"
+    )
+
+    crossover_payload: dict[str, object] = copy.deepcopy(dict(sample_payload))
+    crossover_payload["winner_prefix_hit_range"] = [0.25, 0.9]
+    crossover_payload["prefix_hit_crossover_rate"] = 0.6
+    crossover_env = _section(render_html(crossover_payload), "physical-envelope")
+    assert "Prefix-Hit Regime [est]" in crossover_env
+    assert "[0.25, 0.90]" in crossover_env
+    assert "(crossover=0.60)" in crossover_env
+
+    stable_payload: dict[str, object] = copy.deepcopy(dict(sample_payload))
+    stable_payload["winner_prefix_hit_range"] = [0.0, 1.0]
+    stable_payload["prefix_hit_crossover_rate"] = None
+    stable_env = _section(render_html(stable_payload), "physical-envelope")
+    assert "[0.00, 1.00]" in stable_env
+    assert "(stable)" in stable_env
