@@ -75,6 +75,7 @@ from .serve import (
 )
 from .specs import (
     DispatchRegime,
+    ExecutionMode,
     MeasurementsData,
     MoEMode,
     ObjectiveMode,
@@ -205,6 +206,40 @@ def _parse_layer_groups(raw: str) -> tuple[int, ...]:
     except ValueError as exc:
         msg = f"Invalid --layer-groups value {raw!r}; expected comma-separated ints"
         raise errors.MegakernelConfigError(msg) from exc
+
+
+def _parse_host_table_hbm(
+    raw_items: Sequence[str] | None,
+) -> tuple[tuple[str, bool], ...] | None:
+    """Parse repeated `--host-table-hbm <name>=hbm|cpu` CLI flags."""
+    if raw_items is None:
+        return None
+    overrides: dict[str, bool] = {}
+    true_tokens = frozenset({"hbm", "true", "1", "yes"})
+    false_tokens = frozenset({"cpu", "host", "false", "0", "no"})
+    for raw_entry in raw_items:
+        if "=" not in raw_entry:
+            msg = (
+                f"Invalid --host-table-hbm {raw_entry!r}; expected <table_name>=hbm|cpu"
+            )
+            raise errors.MegakernelConfigError(msg)
+        raw_table_name, raw_placement_value = raw_entry.split("=", 1)
+        table_name = raw_table_name.strip()
+        normalized_placement = raw_placement_value.strip().lower()
+        if not table_name:
+            msg = f"Empty table name in --host-table-hbm {raw_entry!r}"
+            raise errors.MegakernelConfigError(msg)
+        if normalized_placement in true_tokens:
+            overrides[table_name] = True
+        elif normalized_placement in false_tokens:
+            overrides[table_name] = False
+        else:
+            msg = (
+                f"Invalid placement {raw_placement_value!r} in "
+                f"--host-table-hbm {raw_entry!r}; expected hbm/cpu or true/false"
+            )
+            raise errors.MegakernelConfigError(msg)
+    return tuple(overrides.items())
 
 
 def _format_chip_budget_lines() -> list[str]:
@@ -490,6 +525,26 @@ def _add_mesh_and_tuning_args(parser: argparse.ArgumentParser) -> None:
         default="step",
         help="Optimization objective.",
     )
+    _add_execution_and_host_table_args(parser)
+
+
+def _add_execution_and_host_table_args(parser: argparse.ArgumentParser) -> None:
+    """Register `--execution` and repeatable `--host-table-hbm` flags."""
+    parser.add_argument(
+        "--execution",
+        choices=get_args(ExecutionMode),
+        default=None,
+        help="Step execution mode (`full` or Chunked Encoder-Decoder `ced`).",
+    )
+    parser.add_argument(
+        "--host-table-hbm",
+        action="append",
+        default=None,
+        help=(
+            "Override host-table HBM residency as <table_name>=hbm|cpu; "
+            "pass repeatedly for multiple tables."
+        ),
+    )
 
 
 def _add_output_args(parser: argparse.ArgumentParser) -> None:
@@ -745,6 +800,7 @@ def _resolve_cli_batch(args: argparse.Namespace) -> tuple[int, bool]:
 def _build_base_workload(args: argparse.Namespace) -> WorkloadSpec:
     """Construct shared `WorkloadSpec` defaults for sweep and single evaluation."""
     host_per_op_us, host_fused_us, host_explicit = args.host_head_us
+    host_table_hbm_overrides = _parse_host_table_hbm(args.host_table_hbm)
     return WorkloadSpec(
         vmem_alias=args.vmem_alias,
         vmem_fit_headroom=args.vmem_fit_headroom,
@@ -760,6 +816,8 @@ def _build_base_workload(args: argparse.Namespace) -> WorkloadSpec:
         hbm_utilization_cap=args.hbm_utilization_cap,
         dispatch_regime=args.dispatch_regime,
         objective=args.objective,
+        execution=args.execution,
+        host_table_hbm_overrides=host_table_hbm_overrides,
     )
 
 
@@ -943,6 +1001,8 @@ def _run_single_command(
             pcp=args.pcp,
             ep=ep_degree,
             phase=phase,
+            execution=args.execution,
+            host_table_hbm_overrides=_parse_host_table_hbm(args.host_table_hbm),
         )
         recommendation = recommend_parallelism(profile, chip_spec, options=search_opts)
         tp_degree, dcp_degree = recommendation.tp, recommendation.dcp
@@ -1185,6 +1245,7 @@ def build_serve_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Write static-snapshot workbench HTML and exit without serving.",
     )
+    _add_execution_and_host_table_args(parser)
     return parser
 
 
@@ -1210,6 +1271,17 @@ def _resolve_serve_targets(
         else None
     )
     return model_profile, chip_specification, loaded_measurements
+
+
+def _resolve_serve_base_workload(args: argparse.Namespace) -> WorkloadSpec | None:
+    """Parse optional serve workload overrides from CLI flags."""
+    host_table_hbm_overrides = _parse_host_table_hbm(args.host_table_hbm)
+    if args.execution is None and host_table_hbm_overrides is None:
+        return None
+    return WorkloadSpec(
+        execution=args.execution,
+        host_table_hbm_overrides=host_table_hbm_overrides,
+    )
 
 
 def _run_serve_cli(argv: Sequence[str]) -> int:
@@ -1239,10 +1311,14 @@ def _run_serve_cli(argv: Sequence[str]) -> int:
         model_profile, chip_specification, loaded_measurements = _resolve_serve_targets(
             args
         )
+        base_workload = _resolve_serve_base_workload(args)
         sweep_report = advise_regimes(
             model_profile,
             chip_specification,
-            options=RegimeSweepOptions(measurements=loaded_measurements),
+            options=RegimeSweepOptions(
+                measurements=loaded_measurements,
+                base_workload=base_workload,
+            ),
         )
         write_workbench_html(
             model_profile,
@@ -1261,6 +1337,7 @@ def _run_serve_cli(argv: Sequence[str]) -> int:
     model_profile, chip_specification, loaded_measurements = _resolve_serve_targets(
         args
     )
+    base_workload = _resolve_serve_base_workload(args)
     return run_workbench_server(
         model=model_profile,
         chip=chip_specification,
@@ -1269,6 +1346,7 @@ def _run_serve_cli(argv: Sequence[str]) -> int:
             port=port,
             measurements=loaded_measurements,
             open_browser=not args.no_browser,
+            base_workload=base_workload,
         ),
     )
 
