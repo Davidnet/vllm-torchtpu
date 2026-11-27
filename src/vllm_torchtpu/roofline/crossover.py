@@ -357,10 +357,12 @@ def _kv_parts_for_pool(
     geometry: ModelGeometry,
     dtypes: Dtypes,
     chip: ChipSpec,
-    pool: PoolMeshPlan,
-    ctx_len: int,
+    pool_ctx: tuple[PoolMeshPlan, int],
+    *,
+    kv_offload_enabled: bool = False,
 ) -> tuple[float, float]:
     """Return (linear_kv_per_token_bytes, fixed_window_kv_bytes) on one core."""
+    pool, ctx_len = pool_ctx
     par_k = Parallel(
         tp=pool.tp,
         pp=pool.pp,
@@ -371,8 +373,22 @@ def _kv_parts_for_pool(
     )
     pp_part = _resolve_pp_partition(pool, geometry.num_layers)
     if pp_part is not None:
-        return pp_stage_kv_parts(geometry, dtypes, par_k, (pp_part, ctx_len), chip=chip)
-    return kv_bytes_per_core_parts(geometry, dtypes, par_k, ctx_len, chip=chip)
+        return pp_stage_kv_parts(
+            geometry,
+            dtypes,
+            par_k,
+            (pp_part, ctx_len),
+            chip=chip,
+            kv_offload_enabled=kv_offload_enabled,
+        )
+    return kv_bytes_per_core_parts(
+        geometry,
+        dtypes,
+        par_k,
+        ctx_len,
+        chip=chip,
+        kv_offload_enabled=kv_offload_enabled,
+    )
 
 
 def _calc_sweep_kv_ratios(
@@ -442,11 +458,14 @@ class _KvPartsLookup:
         geometry: ModelGeometry,
         dtypes: Dtypes,
         chip: ChipSpec,
+        *,
+        kv_offload_enabled: bool = False,
     ) -> None:
         """Initialize lookup context and empty per-pool KV cache."""
         self._geometry = geometry
         self._dtypes = dtypes
         self._chip = chip
+        self._kv_offload_enabled = kv_offload_enabled
         self._cache: dict[
             tuple[int, int, int, int, str, tuple[int, ...] | None, int],
             tuple[float, float],
@@ -466,7 +485,11 @@ class _KvPartsLookup:
         cached_value = self._cache.get(kv_cache_key)
         if cached_value is None:
             cached_value = _kv_parts_for_pool(
-                self._geometry, self._dtypes, self._chip, pool, ctx_len
+                self._geometry,
+                self._dtypes,
+                self._chip,
+                (pool, ctx_len),
+                kv_offload_enabled=self._kv_offload_enabled,
             )
             self._cache[kv_cache_key] = cached_value
         return cached_value
@@ -785,7 +808,9 @@ def prune_sweep_candidates(
     """Prune candidates strictly dominated across every prefix hit rate in [0, 1]."""
     if len(cands) <= 1:
         return tuple(cands)
-    get_b_kv_parts = _KvPartsLookup(geometry, dtypes, chip)
+    get_b_kv_parts = _KvPartsLookup(
+        geometry, dtypes, chip, kv_offload_enabled=scenario.kv_offload_gb > 0.0
+    )
 
     mixed_groups: dict[
         tuple[object, ...], list[tuple[float, float, int, ParetoPoint]]
@@ -1306,8 +1331,31 @@ class _CrossoverPlanner:
         self.dec_cache: dict[tuple[int, int], tuple[float, float]] = {}
         self.mix_cache: dict[tuple[int, int, int, float, int], float] = {}
         self.pure_chunk_cache: dict[tuple[int, int, float], float] = {}
-        self.get_b_kv_parts = _KvPartsLookup(geometry, dtypes, chip)
+        self.kv_offload_enabled = scenario.kv_offload_gb > 0.0
+        self.get_b_kv_parts = _KvPartsLookup(
+            geometry, dtypes, chip, kv_offload_enabled=self.kv_offload_enabled
+        )
         self._init_wire()
+
+    def _with_scenario_flags(self, shape: StepShape) -> StepShape:
+        """Attach scenario execution, residency, and prefill-draft flags to shape."""
+        return replace(
+            shape,
+            execution=self.scenario.execution,
+            host_table_residency=self.scenario.host_table_residency,
+            prefill_draft=self.scenario.prefill_draft and shape.prefill_tokens > 0,
+        )
+
+    def _build_spec_shape(self, *, batch: int) -> SpecShape:
+        """Build a SpecShape carrying scenario execution and residency flags."""
+        return SpecShape(
+            batch=batch,
+            context=self.ctx_mid,
+            spec_k=self.spec_k,
+            shared_prefix_tokens=self.shared_prefix_tokens,
+            execution=self.scenario.execution,
+            host_table_residency=self.scenario.host_table_residency,
+        )
 
     def _init_wire(self) -> None:
         """Initialize unpadded KV wire transfer bytes when DCN is enabled."""
@@ -1320,18 +1368,32 @@ class _CrossoverPlanner:
             self.wire_kv_post_sw = 0.0
             return
         par_w = Parallel(tp=1, pp=1, ranks_per_chip=self.chip.cores_per_chip)
+        residency = self.scenario.host_table_residency
+        offload = self.kv_offload_enabled
         bd_w0 = hbm_breakdown_per_core_bytes(
             geometry,
             self.dtypes,
             par_w,
-            SeqKvLayout(1, 0, physical_kv_layout=False),
+            SeqKvLayout(
+                1,
+                0,
+                physical_kv_layout=False,
+                host_table_residency=residency,
+                kv_offload_enabled=offload,
+            ),
             chip=self.chip,
         )
         bd_w1 = hbm_breakdown_per_core_bytes(
             geometry,
             self.dtypes,
             par_w,
-            SeqKvLayout(1, 1, physical_kv_layout=False),
+            SeqKvLayout(
+                1,
+                1,
+                physical_kv_layout=False,
+                host_table_residency=residency,
+                kv_offload_enabled=offload,
+            ),
             chip=self.chip,
         )
         self.wire_state_b, self.wire_kv_step1 = bd_w0.state, bd_w1.kv
@@ -1340,14 +1402,26 @@ class _CrossoverPlanner:
                 geometry,
                 self.dtypes,
                 par_w,
-                SeqKvLayout(1, self.sw_w, physical_kv_layout=False),
+                SeqKvLayout(
+                    1,
+                    self.sw_w,
+                    physical_kv_layout=False,
+                    host_table_residency=residency,
+                    kv_offload_enabled=offload,
+                ),
                 chip=self.chip,
             )
             bd_w_sw1 = hbm_breakdown_per_core_bytes(
                 geometry,
                 self.dtypes,
                 par_w,
-                SeqKvLayout(1, self.sw_w + 1, physical_kv_layout=False),
+                SeqKvLayout(
+                    1,
+                    self.sw_w + 1,
+                    physical_kv_layout=False,
+                    host_table_residency=residency,
+                    kv_offload_enabled=offload,
+                ),
                 chip=self.chip,
             )
             self.wire_kv_at_sw = bd_w_sw.kv
@@ -1429,13 +1503,15 @@ class _CrossoverPlanner:
         step_floor_s = self.pre_step_cache.get(step_cache_key)
         if step_floor_s is None:
             topology, parallel, pp_part = self.pool_plans[pool_id]
-            shape = StepShape(
-                batch=0,
-                rows_per_seq=0,
-                context=0,
-                state_writes=0,
-                prefill_tokens=self.scenario.isl,
-                prefix_hit_rate=h_clamped,
+            shape = self._with_scenario_flags(
+                StepShape(
+                    batch=0,
+                    rows_per_seq=0,
+                    context=0,
+                    state_writes=0,
+                    prefill_tokens=self.scenario.isl,
+                    prefix_hit_rate=h_clamped,
+                )
             )
             opts = FloorOptions(
                 dtypes=self.dtypes,
@@ -1544,12 +1620,7 @@ class _CrossoverPlanner:
         pp = parallel.pp
         num_microbatches = min(pp, batch) if pp > 1 else 1
         micro_batch = math.ceil(batch / num_microbatches) if pp > 1 else batch
-        spec_shape = SpecShape(
-            batch=micro_batch,
-            context=self.ctx_mid,
-            spec_k=self.spec_k,
-            shared_prefix_tokens=self.shared_prefix_tokens,
-        )
+        spec_shape = self._build_spec_shape(batch=micro_batch)
         stage_spec_sf = spec_cycle_floor(
             self.geometry, self.chip, parallel, spec_shape, opts
         )
@@ -1573,12 +1644,14 @@ class _CrossoverPlanner:
             total_serial_s = max(full_spec_s, float(num_microbatches) * stage_spec_s)
         else:
             total_serial_s = float(pp) * stage_spec_s
-        ver_shape = StepShape(
-            batch=batch,
-            rows_per_seq=self.spec_k + 1,
-            context=self.ctx_mid,
-            state_writes=1,
-            shared_prefix_tokens=self.shared_prefix_tokens,
+        ver_shape = self._with_scenario_flags(
+            StepShape(
+                batch=batch,
+                rows_per_seq=self.spec_k + 1,
+                context=self.ctx_mid,
+                state_writes=1,
+                shared_prefix_tokens=self.shared_prefix_tokens,
+            )
         )
         verify_serial_s = self._eval_pp_serial_step(
             parallel,
@@ -1618,11 +1691,13 @@ class _CrossoverPlanner:
             self.dec_cache[key] = cached_value
             return cached_value
         topology, parallel, pp_part = self.pool_plans[pool_id]
-        shape = StepShape(
-            batch=resident_batch,
-            rows_per_seq=1,
-            context=self.ctx_mid,
-            shared_prefix_tokens=self.shared_prefix_tokens,
+        shape = self._with_scenario_flags(
+            StepShape(
+                batch=resident_batch,
+                rows_per_seq=1,
+                context=self.ctx_mid,
+                shared_prefix_tokens=self.shared_prefix_tokens,
+            )
         )
         opts = FloorOptions(
             dtypes=self.dtypes,
@@ -1649,14 +1724,16 @@ class _CrossoverPlanner:
         cached_value = self.mix_cache.get(key)
         if cached_value is None:
             topology, parallel, pp_part = self.pool_plans[query.pool_id]
-            shape = StepShape(
-                batch=query.resident_batch,
-                rows_per_seq=self.spec_k + 1,
-                context=self.ctx_mid,
-                state_writes=1,
-                prefill_tokens=query.prefill_tokens,
-                prefix_hit_rate=query.prefix_hit_rate,
-                shared_prefix_tokens=query.shared_prefix_tokens,
+            shape = self._with_scenario_flags(
+                StepShape(
+                    batch=query.resident_batch,
+                    rows_per_seq=self.spec_k + 1,
+                    context=self.ctx_mid,
+                    state_writes=1,
+                    prefill_tokens=query.prefill_tokens,
+                    prefix_hit_rate=query.prefix_hit_rate,
+                    shared_prefix_tokens=query.shared_prefix_tokens,
+                )
             )
             floor_opts = FloorOptions(
                 dtypes=self.dtypes,
@@ -1681,13 +1758,15 @@ class _CrossoverPlanner:
         cached_value = self.pure_chunk_cache.get(key)
         if cached_value is None:
             topology, parallel, pp_part = self.pool_plans[pool_id]
-            shape = StepShape(
-                batch=0,
-                rows_per_seq=0,
-                context=0,
-                state_writes=0,
-                prefill_tokens=prefill_tokens,
-                prefix_hit_rate=prefix_hit_rate,
+            shape = self._with_scenario_flags(
+                StepShape(
+                    batch=0,
+                    rows_per_seq=0,
+                    context=0,
+                    state_writes=0,
+                    prefill_tokens=prefill_tokens,
+                    prefix_hit_rate=prefix_hit_rate,
+                )
             )
             opts = FloorOptions(
                 dtypes=self.dtypes,
