@@ -198,6 +198,10 @@ def _qsa_attention(
         raise ValueError(
             f"raw_keys must be [{num_tokens}, {index_head_dim}], got {raw_keys.shape}."
         )
+    if cos_sin.ndim != 2 or cos_sin.shape[0] != num_tokens:
+        raise ValueError(
+            f"cos_sin must be [{num_tokens}, rotary_dim], got {cos_sin.shape}."
+        )
     if kv_scales.shape != (2,):
         raise ValueError(
             f"kv_scales must be [k_scale, v_scale], got {kv_scales.shape}."

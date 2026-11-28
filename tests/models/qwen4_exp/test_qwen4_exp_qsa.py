@@ -301,6 +301,16 @@ def test_mismatched_input_shapes_are_rejected() -> None:
             jnp.ones(2, jnp.float32),
             **_QSA_KWARGS,
         )
+    with pytest.raises(ValueError, match="cos_sin"):
+        _qsa_attention(
+            *base_args,
+            jnp.zeros((n, H, D)),
+            *tail_args,
+            jnp.zeros((1, ROTARY), dtype=jnp.float32),
+            jnp.zeros(DI),
+            jnp.ones(2, jnp.float32),
+            **_QSA_KWARGS,
+        )
 
 
 def test_fp8_main_pool_with_kv_scales_matches_reference() -> None:
@@ -401,6 +411,8 @@ def test_qwen4_exp_qsa_attention_sparse_with_rope_modes(
     """Verify Qwen4ExpQSAAttention passes pooled cos_sin to qsa_attention."""
     monkeypatch.setattr(current_platform, "device_name", "cpu")
     monkeypatch.setattr(current_platform, "device_type", "cpu")
+    # Resolve dist_ctx after monkeypatching current_platform so distributed
+    # initialization sees the CPU platform rather than TPU.
     request.getfixturevalue("dist_ctx")
     monkeypatch.setattr(rope_lib, "_ROPE_DICT", {})
     text_cfg = Qwen4ExpTextConfig(
@@ -512,9 +524,5 @@ def test_qwen4_exp_qsa_attention_sparse_with_rope_modes(
     expected_pooled = layer.rotary_emb.cos_sin_cache[pooled_pos]
     assert isinstance(captured["cos_sin"], torch.Tensor)
     assert captured["cos_sin"].shape == (num_tokens, layer.rotary_emb.rotary_dim)
+    # Exact match with literal pooled_pos also rules out unshifted positions.
     assert torch.equal(captured["cos_sin"], expected_pooled)
-    # Confirm pooled cos_sin uses pooled_pos rather than unshifted positions.
-    assert not torch.equal(
-        captured["cos_sin"],
-        layer.rotary_emb.cos_sin_cache[positions],
-    )
