@@ -28,6 +28,7 @@ from tests.roofline.conftest import (
 from vllm_torchtpu.roofline import (
     CHIPS,
     TOPOLOGIES,
+    build_solve_payload,
     is_valid_expert_parallel,
     is_valid_gdn_degree,
     is_valid_head_tp,
@@ -248,13 +249,15 @@ def test_basis_models_physics_legality_and_ordering_invariants(
             mode="mixed",
             topologies=(topology,),
             sort_by="interactivity",
-            top_k=_PP_BATCH_CAP_CHECK_TOP_K,
         ),
     )
     for point in splan_tput.candidates:
         assert point.decode_pool.hbm_used_gb <= point.decode_pool.hbm_limit_gb + 1e-6
         assert point.est_ttft_ms > 0.0
         assert point.est_tpot_ms > 0.0
+    payload_inter = build_solve_payload(
+        splan_inter, chip=chip, top_k=_PP_BATCH_CAP_CHECK_TOP_K
+    )
     for concurrency in scenario.concurrencies:
         at_c_tput = [
             point_item
@@ -266,7 +269,13 @@ def test_basis_models_physics_legality_and_ordering_invariants(
             for point_item in splan_inter.candidates
             if point_item.concurrency == concurrency
         ]
-        assert len(at_c_inter) == min(len(at_c_tput), _PP_BATCH_CAP_CHECK_TOP_K)
+        payload_at_c_inter = [
+            point_item
+            for point_item in payload_inter["candidates"]
+            if point_item["concurrency"] == concurrency
+        ]
+        assert len(at_c_inter) == len(at_c_tput)
+        assert len(payload_at_c_inter) == min(len(at_c_tput), _PP_BATCH_CAP_CHECK_TOP_K)
         if at_c_tput:
             assert any(point_item.is_pareto for point_item in at_c_tput)
             assert [

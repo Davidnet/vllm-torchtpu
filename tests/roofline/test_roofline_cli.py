@@ -27,10 +27,12 @@ import pytest
 from tests.roofline.conftest import load_locked_config, run_cli_json
 from vllm_torchtpu.roofline import (
     CHIPS,
+    CeilingRow,
     Dtypes,
     Parallel,
     ServingRequest,
     cli,
+    format_parallelism,
     from_hf_config,
     plan,
 )
@@ -781,7 +783,7 @@ def test_cli_solve_and_ceiling_support_chip_spec_and_dtype_overrides(
     locked_config_path: Callable[[str], Path],
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Verify solve and ceiling honor --chip-spec, dtype flags, and 11-field parity."""
+    """Verify solve and ceiling honor --chip-spec, dtype flags, and 15-field parity."""
     qwen35_path = locked_config_path("qwen3_5_397b_fp8.json")
     spec_path = tmp_path / "custom_chip.json"
     spec_path.write_text(
@@ -828,6 +830,9 @@ def test_cli_solve_and_ceiling_support_chip_spec_and_dtype_overrides(
     payload = run_cli_json(capsys, solve_argv)
     assert isinstance(payload, dict)
     assert payload["chip"] == "tpu7x_override_test"
+    assert payload["dtypes"]["kv_dtype"] == "fp8"
+    assert payload["dtypes"]["kv_source"] == "flag"
+    assert payload["dtypes"]["act"] == "a16"
     assert payload["candidates"]
 
     rc_ceil = cli.main(["ceiling", *common_flags])
@@ -837,6 +842,7 @@ def test_cli_solve_and_ceiling_support_chip_spec_and_dtype_overrides(
     rows = json.loads(captured.out)
     assert len(rows) == len(payload["candidates"])
     for row, cand in zip(rows, payload["candidates"], strict=True):
+        assert len(row) == len(CeilingRow.__annotations__)
         assert row == {
             "est_interactivity_tok_s": cand["est_interactivity_tok_s"],
             "token_throughput_per_chip": cand["token_throughput_per_chip"],
@@ -849,4 +855,16 @@ def test_cli_solve_and_ceiling_support_chip_spec_and_dtype_overrides(
             "binding_unit": cand["binding"],
             "slo_met": cand["slo_met"],
             "is_pareto": cand["is_pareto"],
+            "decode_topology": cand["decode_pool"]["topology"],
+            "decode_parallelism": format_parallelism(cand["decode_pool"]),
+            "prefill_topology": (
+                cand["prefill_pool"]["topology"]
+                if cand["prefill_pool"] is not None
+                else None
+            ),
+            "prefill_parallelism": (
+                format_parallelism(cand["prefill_pool"])
+                if cand["prefill_pool"] is not None
+                else None
+            ),
         }
