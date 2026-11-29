@@ -31,6 +31,10 @@ from .constants import (
     SOLVE_SCHEMA,
     UNIT_GIGA,
 )
+from .families import (
+    build_bound_families_by_concurrency,
+    ordered_candidates_by_concurrency,
+)
 from .schema import (
     CeilingRow,
     HfConfigDiffPayload,
@@ -43,6 +47,7 @@ from .schema import (
     SortBy,
     TopKEntry,
     _point_struct_key,
+    candidate_sort_key,
     effective_slo_verdict,
     format_parallelism,
     format_submodule_parallelism,
@@ -60,11 +65,13 @@ __all__ = [
     "ProvenancePayload",
     "SolvePayload",
     "TopKEntry",
+    "build_bound_families_by_concurrency",
     "build_solve_payload",
     "emit_ceiling_rows",
     "format_parallelism",
     "format_solve_json",
     "format_submodule_parallelism",
+    "ordered_candidates_by_concurrency",
     "top_layout_roles",
     "top_layouts",
 ]
@@ -125,17 +132,11 @@ def _opposite_sort_by(sort_by: SortBy) -> SortBy:
     return "throughput" if sort_by == "interactivity" else "interactivity"
 
 
-def _rank_sort_key(point: ParetoPoint, sort_by: SortBy) -> tuple[float, float, int]:
-    """Return descending objective tuple with chip-count tie-breaker."""
-    primary, secondary = _metric_pair(point, sort_by)
-    return (-primary, -secondary, point.total_chips)
-
-
 def top_layouts(
     plan: ServingPlan,
     top_k: int | None = None,
 ) -> tuple[ParetoPoint, ...]:
-    """Return distinct layouts ordered by plan.sort_by, optionally cut to k."""
+    """Return distinct layouts ordered by plan.sort_by, optionally cut to ``top_k``."""
     if top_k is not None and top_k <= 0:
         return ()
     slo_cands = [point_item for point_item in plan.candidates if point_item.slo_met]
@@ -151,7 +152,7 @@ def top_layouts(
             best[key] = point
     ranked = sorted(
         best.values(),
-        key=lambda point_item: _rank_sort_key(point_item, plan.sort_by),
+        key=lambda point_item: candidate_sort_key(point_item, plan.sort_by),
     )
     if top_k is None:
         return tuple(ranked)
@@ -169,7 +170,7 @@ def top_layouts(
         selected[-1] = opposite
     elif sel_keys.index(opp_key) > 0:
         selected[sel_keys.index(opp_key)] = opposite
-    selected.sort(key=lambda point_item: _rank_sort_key(point_item, plan.sort_by))
+    selected.sort(key=lambda point_item: candidate_sort_key(point_item, plan.sort_by))
     return tuple(selected)
 
 
@@ -179,7 +180,7 @@ def top_layout_roles(
     *,
     sort_by: SortBy = "throughput",
 ) -> list[tuple[ParetoPoint, str, float]]:
-    """Annotate selected Top-K points with role labels and Rank-1 metric margins."""
+    """Annotate ordered eligible points with role labels and Rank-1 metric margins."""
     is_interactivity = sort_by == "interactivity"
     top1_metric = _metric_pair(top_pts[0], sort_by)[0] if top_pts else 0.0
     opposite_sort = _opposite_sort_by(sort_by)
@@ -425,6 +426,52 @@ def build_solve_payload(
             "pd_ratio": pins_map.get("pd_ratio"),
         },
     }
+    ordered_by_conc = (
+        {}
+        if top_k is not None and top_k <= 0
+        else ordered_candidates_by_concurrency(plan, top_k=None)
+    )
+    concurrency_top_k: dict[str, list[TopKEntry]] = {}
+    for concurrency, concurrency_points in ordered_by_conc.items():
+        eligible_conc = tuple(
+            point
+            for point in concurrency_points
+            if effective_slo_verdict(point) != SLO_VERDICT_RULED_OUT and point.slo_met
+        )
+        ruled_conc = [
+            point
+            for point in concurrency_points
+            if effective_slo_verdict(point) == SLO_VERDICT_RULED_OUT
+            or not point.slo_met
+        ]
+        conc_frontier = [
+            point
+            for point in eligible_conc
+            if not _is_2d_dominated(point, eligible_conc)
+        ]
+        entries: list[TopKEntry] = [
+            {
+                "frontier_role": role,
+                "margin_vs_rank1_pct": margin,
+                "point": asdict(point),
+            }
+            for point, role, margin in top_layout_roles(
+                eligible_conc, conc_frontier, sort_by=plan.sort_by
+            )
+        ]
+        entries.extend(
+            {
+                "frontier_role": effective_slo_verdict(point),
+                "margin_vs_rank1_pct": 0.0,
+                "point": asdict(point),
+            }
+            for point in ruled_conc
+        )
+        concurrency_top_k[str(concurrency)] = (
+            entries[:top_k] if top_k is not None else entries
+        )
+    payload["concurrency_top_k"] = concurrency_top_k
+    payload["bound_families_by_concurrency"] = build_bound_families_by_concurrency(plan)
     if dtypes is not None:
         dtypes_dict: dict[str, object] = dict(asdict(dtypes).items())
         dtypes_dict["hf_config_diffs"] = diff_entries

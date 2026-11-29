@@ -427,7 +427,10 @@ def test_report_sections_headers_and_pool_glossary(
         assert marker in sample_html
     assert "__AXIS" not in sample_html
     assert "__VISIBLE_ROWS__" not in sample_html
-    assert 'id="bound-families-table"' not in sample_html
+    assert 'id="bound-families-table"' in sample_html
+    no_families_payload = dict(sample_payload)
+    no_families_payload.pop("bound_families_by_concurrency", None)
+    assert 'id="bound-families-table"' not in render_html(no_families_payload)
     assert sample_html.count("Free Headroom") == 1
     assert not re.search(r"<th[^>]*>\s*[ch]\s*</th>", sample_html, re.IGNORECASE)
     assert not re.search(r"\d+c / \d+h", sample_html)
@@ -501,7 +504,16 @@ def test_report_ruled_out_and_empty_infeasible_states(
         assert "recommended layout is infeasible" in html_text
         return
 
-    payload.update({"recommended": None, "candidates": [], "frontier": [], "top_k": []})
+    payload.update(
+        {
+            "recommended": None,
+            "candidates": [],
+            "frontier": [],
+            "top_k": [],
+            "concurrency_top_k": {},
+            "bound_families_by_concurrency": {},
+        }
+    )
     if case_id == "none_slo_unmet":
         payload["warnings"] = [
             "SLO_UNMET: no feasible topology met latency constraints",
@@ -1426,6 +1438,8 @@ def test_report_pins_disagg_edge_guards_and_cli_html_output(
     mutated["candidates"] = [first_cand]
     mutated["frontier"] = []
     mutated["top_k"] = []
+    mutated["concurrency_top_k"] = {}
+    mutated["bound_families_by_concurrency"] = {}
     mutated["recommended"] = first_cand
     mutated["hbm_reserve_gb"] = 1000.0
     dest_path = write_html(mutated, tmp_path / "edge.html")
