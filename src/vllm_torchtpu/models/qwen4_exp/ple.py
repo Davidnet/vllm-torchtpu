@@ -696,7 +696,7 @@ class PLEStateCache(nn.Module, MambaBase):
         has_history = metadata.seq_lens[:num_reqs] - query_lens > 0
         conv_window, ngram_context = read_ple_state(
             pool,
-            metadata.mamba_state_indices[:num_reqs],
+            self._read_blocks(metadata, num_reqs),
             block_size=self._cache_config.block_size,
             is_lbhnc=self._is_lbhnc(),
             window_shape=self._window_shape,
@@ -715,7 +715,7 @@ class PLEStateCache(nn.Module, MambaBase):
         prev_windows: torch.Tensor,
         ple_out: PLEOutput,
     ) -> None:
-        """Writes each request's next state (and any prefill checkpoint) to the pool."""
+        """Writes each request's next state and its checkpoints to the pool."""
         pool = self.kv_cache[0]
         if pool.numel() == 0:
             return
@@ -724,11 +724,31 @@ class PLEStateCache(nn.Module, MambaBase):
         num_reqs = query_start_loc.numel() - 1
         query_lens = query_start_loc[1:] - query_start_loc[:-1]
         token_ids = inputs.input_ids.to(torch.int32)
-        blocks_out = metadata.mamba_state_indices[:num_reqs]
-        windows_out = ple_out.conv_window
-        context_out = ragged_tail(
-            token_ids, inputs.ngram_context, query_start_loc, query_lens
-        )
+        if metadata.mamba_ckpt_indices is None:
+            blocks_out = metadata.mamba_state_indices[:num_reqs]
+            windows_out = ple_out.conv_window
+            context_out = ragged_tail(
+                token_ids, inputs.ngram_context, query_start_loc, query_lens
+            )
+        else:
+            blocks, ends = self._checkpoint_plan(metadata, query_lens)
+            blocks_out = blocks.flatten()
+            windows_out = torch.cat(
+                [
+                    ragged_tail(
+                        ple_out.conv_input, prev_windows, query_start_loc, slot_ends
+                    )
+                    for slot_ends in ends.unbind(0)
+                ]
+            )
+            context_out = torch.cat(
+                [
+                    ragged_tail(
+                        token_ids, inputs.ngram_context, query_start_loc, slot_ends
+                    )
+                    for slot_ends in ends.unbind(0)
+                ]
+            )
         checkpoint_offsets = metadata.mamba_prefill_ckpt_offsets
         if checkpoint_offsets is not None:
             offsets = checkpoint_offsets[:num_reqs]
@@ -762,6 +782,48 @@ class PLEStateCache(nn.Module, MambaBase):
             block_size=self._cache_config.block_size,
             is_lbhnc=self._is_lbhnc(),
         )
+
+    @staticmethod
+    def _read_blocks(metadata: Any, num_reqs: int) -> torch.Tensor:
+        """Block each request resumes its state from, shape [num_reqs].
+
+        Under speculative decoding a request owns one checkpoint block per
+        verify-window position and resumes from the one its last verify step
+        accepted, like the GDN layer whose blocks this state lives in
+        (kernels/gdn/v3/metadata.py).
+        """
+        state_blocks = metadata.mamba_state_indices[:num_reqs]
+        checkpoint_blocks = metadata.mamba_ckpt_indices
+        if checkpoint_blocks is None:
+            return state_blocks
+        accepted = metadata.mamba_slot_read_offsets[state_blocks].to(torch.int64)
+        return checkpoint_blocks[:num_reqs].gather(1, accepted.unsqueeze(1)).squeeze(1)
+
+    @staticmethod
+    def _checkpoint_plan(
+        metadata: Any, query_lens: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Speculative checkpoint writes as (blocks, ends), each [slots, num_reqs].
+
+        Slot ``t`` of a request takes its state after ``ends[t]`` query tokens.
+        A decode or verify window checkpoints after each of its tokens; a
+        prefill chunk only after its last one, in slot 0. A slot the request
+        does not fill writes the pool's null block 0. These are the GDN
+        kernel's rules (StateOutBufferedRef in kernels/gdn/v3/memory_ref.py).
+        """
+        num_reqs = query_lens.shape[0]
+        blocks = metadata.mamba_ckpt_indices[:num_reqs].T
+        slots = torch.arange(
+            blocks.shape[0], dtype=query_lens.dtype, device=query_lens.device
+        ).unsqueeze(1)
+        requests = torch.arange(
+            num_reqs, dtype=query_lens.dtype, device=query_lens.device
+        )
+        # Windowed requests (decodes, then verify windows) lead the batch.
+        is_window = requests < metadata.mamba_request_distribution[0]
+        ends = torch.where(is_window, (slots + 1).minimum(query_lens), query_lens)
+        filled = torch.where(is_window, slots < query_lens, slots == 0)
+        return torch.where(filled, blocks, 0), ends
 
     def _is_lbhnc(self) -> bool:
         return self._cache_config.get_resolved_kv_cache_layout() is KVCacheLayout.LBHNC

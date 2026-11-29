@@ -1096,3 +1096,22 @@ def test_ple_table_finalize_weights_chunks_large_table(
         assert table._weight_chunks is not None
         assert len(table._weight_chunks) > 1
         torch.testing.assert_close(table.local_rows(ids), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("num_spec", [0, 3])
+def test_mamba_state_shape_has_a_conv_row_per_speculative_token(num_spec: int) -> None:
+    """The pool is sized from this shape, so it must match the one the GDN
+    layers size their state from (QwenGatedDeltaNetAttention.get_state_shape)."""
+    vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_text_config=_text_config(linear_conv_kernel_dim=4)
+        ),
+        parallel_config=SimpleNamespace(tensor_parallel_size=1),
+        speculative_config=SimpleNamespace(num_speculative_tokens=num_spec)
+        if num_spec
+        else None,
+    )
+    assert Qwen4ExpForCausalLM.get_mamba_state_shape_from_config(vllm_config) == (
+        (3 + num_spec, 40),
+        (3, 8, 8),
+    )
