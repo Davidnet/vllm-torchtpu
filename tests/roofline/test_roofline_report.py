@@ -461,7 +461,16 @@ def test_report_verdict_badges_and_slo_banners(
     """Badge text and banners follow no-SLO, met, and undecided states."""
     payload: dict[str, object] = copy.deepcopy(dict(sample_payload))
     if case_id == "no_slo":
-        tbody_html = _tbody(render_html(payload), "explorer-tbody")
+        rec_no_slo = sample_payload["recommended"]
+        assert isinstance(rec_no_slo, dict)
+        floor_tput = rec_no_slo["floor_throughput_per_chip"]
+        assert isinstance(floor_tput, (int, float))
+        assert floor_tput > 0.0
+        html_text = render_html(payload)
+        assert "Max Ceiling Tput" in html_text
+        max_html_bytes = 1_000_000
+        assert len(html_text.encode("utf-8")) < max_html_bytes
+        tbody_html = _tbody(html_text, "explorer-tbody")
         assert "No SLO" in tbody_html
         assert "Est. Meets" not in tbody_html
         return
@@ -480,6 +489,7 @@ def test_report_verdict_badges_and_slo_banners(
     payload["warnings"] = []
     html_text = render_html(payload)
     assert "UNDECIDED" in _section(html_text, "physical-envelope")
+    assert "INFEASIBLE" not in _section(html_text, "physical-envelope")
     assert "recommended layout is infeasible" not in html_text
 
 
@@ -752,6 +762,13 @@ def test_family_tab_first_paint(
         assert "No mesh families at this concurrency" in family_tbody
 
 
+def _svg_circle_center(markup: str) -> tuple[str, str]:
+    """Extract cx, cy pixel tuple from an SVG circle attribute fragment."""
+    found = re.search(r'cx="([0-9.]+)" cy="([0-9.]+)"', markup)
+    assert found is not None
+    return found.group(1), found.group(2)
+
+
 @pytest.mark.parametrize("tpot_slo_ms", [None, 50.0])
 def test_tradeoff_legend_and_callouts(
     tpot_slo_ms: float | None,
@@ -796,14 +813,8 @@ def test_tradeoff_legend_and_callouts(
     assert ">Max Est. Tput<" in chart_sec
     assert ">Min Bound TPOT<" not in chart_sec
 
-    def _center(markup: str) -> tuple[str, str]:
-        """Extract cx, cy pixel tuple from an SVG circle attribute fragment."""
-        found = re.search(r'cx="([0-9.]+)" cy="([0-9.]+)"', markup)
-        assert found is not None
-        return found.group(1), found.group(2)
-
     point_centers = {
-        title.rsplit(", ", 1)[1]: _center(attrs)
+        title.rsplit(", ", 1)[1]: _svg_circle_center(attrs)
         for attrs, title in re.findall(
             r'<circle ([^>]*style="cursor:pointer")><title>([^<]*)</title>', chart_sec
         )
@@ -813,8 +824,8 @@ def test_tradeoff_legend_and_callouts(
         stroke_match = re.search(r'stroke="(#[0-9a-f]{6})"', attrs)
         assert stroke_match is not None
         rings[stroke_match.group(1)] = attrs
-    assert _center(rings["#d97706"]) == point_centers["20.0 tok/s"]
-    assert _center(rings["#7c3aed"]) == point_centers["30.0 tok/s"]
+    assert _svg_circle_center(rings["#d97706"]) == point_centers["20.0 tok/s"]
+    assert _svg_circle_center(rings["#7c3aed"]) == point_centers["30.0 tok/s"]
     assert 'stroke-dasharray="3,2"' in rings["#7c3aed"]
     assert "stroke-dasharray" not in rings["#d97706"]
 

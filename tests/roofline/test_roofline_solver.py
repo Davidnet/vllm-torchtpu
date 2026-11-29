@@ -2110,11 +2110,28 @@ def test_slo_unmet_warning_fires_alongside_context_warning_and_pool_only() -> No
         mixed_scenario,
         SolveOptions(mode="mixed", max_chips=8, topologies=(rf.TOPOLOGIES["2x2x1"],)),
     )
-    assert mixed_plan.recommended is None
+    assert mixed_plan.recommended is not None
+    assert mixed_plan.recommended.slo_met is False
+    assert mixed_plan.recommended.slo_verdict == rf.SLO_VERDICT_UNDECIDED
+    assert rf.UNDECIDED_SLO_WARNING in mixed_plan.warnings
     assert any(
         "CONTEXT_EXCEEDS_MAX_POSITION_EMBEDDINGS" in w for w in mixed_plan.warnings
     )
     assert any("SLO_UNMET" in w for w in mixed_plan.warnings)
+
+    ruled_out_tpot_ms = 0.001
+    ruled_out_plan = rf.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        chip,
+        dc_replace(mixed_scenario, tpot_slo_ms=ruled_out_tpot_ms),
+        SolveOptions(mode="mixed", max_chips=8, topologies=(rf.TOPOLOGIES["2x2x1"],)),
+    )
+    assert ruled_out_plan.recommended is None
+    assert any(
+        "CONTEXT_EXCEEDS_MAX_POSITION_EMBEDDINGS" in w for w in ruled_out_plan.warnings
+    )
+    assert any("SLO_UNMET" in w for w in ruled_out_plan.warnings)
 
     pool_only_scenario = rf.TrafficScenario(
         name="pool-only-slo-unmet",

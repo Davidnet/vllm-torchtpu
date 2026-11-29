@@ -63,10 +63,13 @@ _CEILING_KEYS: tuple[str, ...] = (
     "output_throughput_per_chip",
     "est_ttft_ms",
     "est_tpot_ms",
+    "bound_tpot_ms",
     "concurrency",
     "total_chips",
     "mode",
     "binding_unit",
+    "min_decode_seqs",
+    "floor_throughput_per_chip",
     "slo_met",
     "is_pareto",
     "decode_topology",
@@ -1826,6 +1829,7 @@ def test_per_concurrency_frontier_and_roles_computed_before_top_k() -> None:
         points_by_concurrency.setdefault(point.concurrency, []).append(point)
     synth_candidates: list[rf_pkg.ParetoPoint] = []
     synth_frontier: list[rf_pkg.ParetoPoint] = []
+    equal_bound_ms = 10.0
     for concurrency in (1, 16):
         concurrency_points = points_by_concurrency[concurrency]
         assert len(concurrency_points) >= _MIN_SYNTH_CANDIDATES
@@ -1833,6 +1837,7 @@ def test_per_concurrency_frontier_and_roles_computed_before_top_k() -> None:
             concurrency_points[0],
             token_throughput_per_chip=500.0,
             est_interactivity_tok_s=10.0,
+            bound_tpot_ms=equal_bound_ms,
             slo_met=True,
             slo_verdict="estimate_meets",
         )
@@ -1840,6 +1845,7 @@ def test_per_concurrency_frontier_and_roles_computed_before_top_k() -> None:
             concurrency_points[1],
             token_throughput_per_chip=400.0,
             est_interactivity_tok_s=20.0,
+            bound_tpot_ms=equal_bound_ms,
             slo_met=True,
             slo_verdict="estimate_meets",
         )
@@ -1847,6 +1853,7 @@ def test_per_concurrency_frontier_and_roles_computed_before_top_k() -> None:
             concurrency_points[2],
             token_throughput_per_chip=200.0,
             est_interactivity_tok_s=100.0,
+            bound_tpot_ms=equal_bound_ms,
             slo_met=True,
             slo_verdict="estimate_meets",
         )
@@ -1877,3 +1884,196 @@ def test_per_concurrency_frontier_and_roles_computed_before_top_k() -> None:
         assert len(top2_entries) == _TOP_K_TWO
         assert top2_entries == full_entries[:_TOP_K_TWO]
         assert top2_entries[1]["frontier_role"] == "balanced_knee"
+
+
+_TOP_K_FIVE: int = 5
+
+
+def test_top_layouts_bounded_top_k_preserves_fastest_and_min_bound_anchors() -> None:
+    """Bounded top_k keeps fastest at slot -1 and injects min_tpot_bound."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    base_plan = rf_pkg.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        rf_pkg.CHIPS["tpu7x"],
+        rf_pkg.TrafficScenario(
+            name="anchor-collision",
+            isl=2048,
+            osl=256,
+            prefix_hit_rate=0.0,
+            accept_len=1.0,
+            think_time_s=0.0,
+            concurrencies=(16,),
+            kv_working_set_turns=1.0,
+        ),
+        rf_pkg.SolveOptions(mode="mixed", max_chips=8),
+    )
+    assert len(base_plan.candidates) >= _TOP_K_FIVE
+    base_pts = list(base_plan.candidates[:_TOP_K_FIVE])
+
+    # Case 1: fastest sits at ranked[top_k - 1] (index 2 for top_k=3),
+    # while index 4 has the lowest bound_tpot_ms -> min_tpot_bound replaces index 1.
+    p0 = replace(
+        base_pts[0],
+        token_throughput_per_chip=500.0,
+        est_interactivity_tok_s=50.0,
+        bound_tpot_ms=10.0,
+        slo_met=True,
+        slo_verdict="estimate_meets",
+    )
+    p1 = replace(
+        base_pts[1],
+        token_throughput_per_chip=400.0,
+        est_interactivity_tok_s=60.0,
+        bound_tpot_ms=9.0,
+        slo_met=True,
+        slo_verdict="estimate_meets",
+    )
+    p2_fastest = replace(
+        base_pts[2],
+        token_throughput_per_chip=300.0,
+        est_interactivity_tok_s=200.0,
+        bound_tpot_ms=8.0,
+        slo_met=True,
+        slo_verdict="estimate_meets",
+    )
+    p3 = replace(
+        base_pts[3],
+        token_throughput_per_chip=200.0,
+        est_interactivity_tok_s=70.0,
+        bound_tpot_ms=7.0,
+        slo_met=True,
+        slo_verdict="estimate_meets",
+    )
+    p4_min_bound = replace(
+        base_pts[4],
+        token_throughput_per_chip=100.0,
+        est_interactivity_tok_s=80.0,
+        bound_tpot_ms=2.0,
+        slo_met=True,
+        slo_verdict="estimate_meets",
+    )
+    syn_plan = replace(
+        base_plan,
+        candidates=(p0, p1, p2_fastest, p3, p4_min_bound),
+        frontier=(p0, p2_fastest),
+        sort_by="throughput",
+    )
+    top3 = rf_pkg.top_layouts(syn_plan, top_k=_TOP_K_THREE)
+    assert len(top3) == _TOP_K_THREE
+    assert {pt.token_throughput_per_chip for pt in top3} == {500.0, 300.0, 100.0}
+    roles = {
+        pt.token_throughput_per_chip: role
+        for pt, role, _ in rf_pkg.top_layout_roles(
+            top3, syn_plan.frontier, sort_by="throughput"
+        )
+    }
+    assert roles[500.0] == "max_throughput"
+    assert roles[300.0] == "max_interactivity"
+    assert roles[100.0] == "min_tpot_bound"
+
+    # Case 2: both fastest (index 3) and min_tpot_bound (index 4) start outside top 3.
+    p2_mid = replace(p2_fastest, est_interactivity_tok_s=65.0)
+    p3_fastest = replace(p3, est_interactivity_tok_s=220.0)
+    syn_both = replace(
+        syn_plan,
+        candidates=(p0, p1, p2_mid, p3_fastest, p4_min_bound),
+        frontier=(p0, p3_fastest),
+    )
+    top3_both = rf_pkg.top_layouts(syn_both, top_k=_TOP_K_THREE)
+    assert {pt.token_throughput_per_chip for pt in top3_both} == {500.0, 200.0, 100.0}
+    roles_both = {
+        pt.token_throughput_per_chip: role
+        for pt, role, _ in rf_pkg.top_layout_roles(
+            top3_both, syn_both.frontier, sort_by="throughput"
+        )
+    }
+    assert roles_both[500.0] == "max_throughput"
+    assert roles_both[200.0] == "max_interactivity"
+    assert roles_both[100.0] == "min_tpot_bound"
+
+
+_TIE_TPOT_BOUND_MS: float = 10.0
+_LOW_BOUND_TTFT_MS: float = 20.0
+_HIGH_BOUND_TTFT_MS: float = 80.0
+_LOW_EST_TTFT_MS: float = 100.0
+_HIGH_EST_TTFT_MS: float = 500.0
+_FALLBACK_EST_TTFT_MS: float = 15.0
+_SINGLE_FAMILY_COUNT: int = 1
+
+
+def test_bound_family_tie_breaks_best_point_on_ttft_floor() -> None:
+    """When TPOT floors tie, best_point picks lower bound_ttft_ms over est_ttft_ms."""
+    bundle = load_locked_bundle("qwen3_5_397b_fp8.json")
+    base_plan = rf_pkg.solve_serving_plan(
+        bundle.geometry,
+        bundle.dtypes,
+        rf_pkg.CHIPS["tpu7x"],
+        rf_pkg.TrafficScenario(
+            name="ttft-tie-break",
+            isl=2048,
+            osl=256,
+            prefix_hit_rate=0.0,
+            accept_len=1.0,
+            think_time_s=0.0,
+            concurrencies=(16,),
+            kv_working_set_turns=1.0,
+        ),
+        rf_pkg.SolveOptions(mode="mixed", max_chips=8),
+    )
+    assert base_plan.candidates
+    base_pt = base_plan.candidates[0]
+
+    pt_low_bound_ttft = replace(
+        base_pt,
+        bound_tpot_ms=_TIE_TPOT_BOUND_MS,
+        envelope_tpot_ms=0.0,
+        bound_ttft_ms=_LOW_BOUND_TTFT_MS,
+        est_ttft_ms=_HIGH_EST_TTFT_MS,
+        binding="hbm",
+        token_throughput_per_chip=100.0,
+        slo_met=True,
+        slo_verdict="estimate_meets",
+    )
+    pt_low_est_ttft = replace(
+        base_pt,
+        bound_tpot_ms=_TIE_TPOT_BOUND_MS,
+        envelope_tpot_ms=0.0,
+        bound_ttft_ms=_HIGH_BOUND_TTFT_MS,
+        est_ttft_ms=_LOW_EST_TTFT_MS,
+        binding="matmul",
+        token_throughput_per_chip=400.0,
+        slo_met=True,
+        slo_verdict="estimate_meets",
+    )
+    families = rf_pkg.build_bound_families_by_concurrency(
+        replace(
+            base_plan,
+            candidates=(pt_low_est_ttft, pt_low_bound_ttft),
+            frontier=(pt_low_est_ttft,),
+        )
+    )
+    conc_families = families["16"]
+    assert len(conc_families) == _SINGLE_FAMILY_COUNT
+    assert conc_families[0]["binding"] == "hbm"
+    assert conc_families[0]["min_bound_ttft_ms"] == pytest.approx(_LOW_BOUND_TTFT_MS)
+
+    pt_fallback = replace(
+        pt_low_est_ttft,
+        bound_ttft_ms=0.0,
+        est_ttft_ms=_FALLBACK_EST_TTFT_MS,
+        binding="vector",
+    )
+    fallback_families = rf_pkg.build_bound_families_by_concurrency(
+        replace(
+            base_plan,
+            candidates=(pt_low_bound_ttft, pt_fallback),
+            frontier=(pt_fallback,),
+        )
+    )
+    fallback_conc_families = fallback_families["16"]
+    assert len(fallback_conc_families) == _SINGLE_FAMILY_COUNT
+    assert fallback_conc_families[0]["binding"] == "vector"
+    assert fallback_conc_families[0]["min_bound_ttft_ms"] == pytest.approx(
+        _FALLBACK_EST_TTFT_MS
+    )
