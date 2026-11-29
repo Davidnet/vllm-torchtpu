@@ -17,6 +17,7 @@
 Usage:
     check_regression.py --mode <perf|eval> --results-dir <dir> --baseline <baseline.json> [--tolerance 0.05]
     check_regression.py --mode perf --results-dir <dir> --roofline-targets <targets.json> --config-name <config> [--chips <N>] [--min-roofline-ratio 0.8]
+    check_regression.py --mode perf --results-dir <dir> --agentx-gpu-reference <gpu.json> --chips <N> [--min-gpu-ratio 0.8]
     check_regression.py --mode <perf|eval> --calibrate --results-dir <dir> [<dir2> ...]
     check_regression.py --mode update --baseline <new.json> [--previous-baseline <old.json>]
 """  # noqa: E501
@@ -38,6 +39,7 @@ _SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
+import agentx_gate  # noqa: E402
 import baseline_policy  # noqa: E402
 import roofline_gate  # noqa: E402
 
@@ -528,24 +530,37 @@ def _run_update(parser: argparse.ArgumentParser, args: argparse.Namespace) -> in
 def _run_perf_check(
     parser: argparse.ArgumentParser, args: argparse.Namespace, tolerance: float
 ) -> int:
-    roofline_gate.validate_roofline_flags(parser, args)
+    roofline_gate.validate_perf_speed_flags(parser, args)
 
     not_modeled = None
     resolved_roofline: roofline_gate.ResolvedRoofline | None = None
+    chips: int | None = None
+    gpu_ref: list[agentx_gate.GpuReferencePoint] | None = None
+    agentx_points: list[agentx_gate.AgentxPoint] = []
     results: dict[str, dict] = {}
     try:
+        if args.roofline_targets is not None or args.agentx_gpu_reference is not None:
+            chips = roofline_gate.resolve_physical_chips(
+                args.chips, args.prefill_chips, args.decode_chips
+            )
         if args.min_roofline_ratio is not None:
             roofline_gate.positive_number(
                 args.min_roofline_ratio, "--min-roofline-ratio"
             )
+        if args.min_gpu_ratio is not None:
+            roofline_gate.positive_number(args.min_gpu_ratio, "--min-gpu-ratio")
         if args.roofline_targets is not None:
-            chips = roofline_gate.resolve_physical_chips(
-                args.chips, args.prefill_chips, args.decode_chips
-            )
             roofline = roofline_gate.load_roofline_targets(args.roofline_targets)
             not_modeled, resolved_roofline = roofline_gate.resolve_roofline_config(
                 roofline, args.config_name, chips
             )
+        if args.agentx_gpu_reference is not None:
+            gpu_ref = agentx_gate.load_gpu_reference(args.agentx_gpu_reference)
+            if chips is None:
+                raise ValueError(
+                    "--chips or --prefill-chips/--decode-chips is required with "
+                    "--agentx-gpu-reference"
+                )
         # A config that is not modeled only prints a note, which needs no results.
         if args.baseline is not None or resolved_roofline is not None:
             results = load_perf_results(args.results_dir[0])
@@ -560,6 +575,8 @@ def _run_perf_check(
                 resolved_roofline.config_name,
                 min_ratio=args.min_roofline_ratio,
             )
+        if gpu_ref is not None:
+            agentx_points = agentx_gate.load_agentx_points_checked(args.results_dir[0])
     except ValueError as e:
         print(f"ERROR: {e}", file=sys.stderr)
         return 2
@@ -601,6 +618,22 @@ def _run_perf_check(
                 )
             )
 
+    if gpu_ref is not None:
+        assert chips is not None
+        label = args.config_name or args.results_dir[0].resolve().name
+        agentx_result = agentx_gate.check_agentx_gpu(
+            agentx_points,
+            gpu_ref,
+            chips,
+            config_name=label,
+            min_ratio=args.min_gpu_ratio,
+        )
+        if agentx_result:
+            assert args.min_gpu_ratio is not None
+            failures.extend(
+                agentx_gate.format_agentx_failures(agentx_result, args.min_gpu_ratio)
+            )
+
     if failures:
         for line in failures:
             print(line, file=sys.stderr)
@@ -608,10 +641,10 @@ def _run_perf_check(
     roofline_gated = roofline_result is not None and any(
         r.status.startswith(("PASS", "FAIL")) for r in roofline_result.rows
     )
-    if baseline is not None or roofline_gated:
+    if baseline is not None or roofline_gated or args.min_gpu_ratio is not None:
         print("PASS: all gated metrics within tolerance.")
     else:
-        print("PASS: advisory roofline check complete.")
+        print("PASS: advisory speed checks complete.")
     return 0
 
 
@@ -664,6 +697,7 @@ def main() -> int:
         "0 ungates TTFT for every cell.",
     )
     roofline_gate.add_roofline_args(parser)
+    agentx_gate.add_agentx_args(parser)
     args = parser.parse_args()
 
     if args.mode == "update":
@@ -687,7 +721,9 @@ def main() -> int:
     if args.mode != "perf" or args.calibrate:
         rejected = sorted(
             dest
-            for dest in roofline_gate.ROOFLINE_ARG_NAMES
+            for dest in (
+                roofline_gate.ROOFLINE_ARG_NAMES | agentx_gate.AGENTX_ARG_NAMES
+            )
             if getattr(args, dest) != parser.get_default(dest)
         )
         if rejected:
@@ -725,8 +761,16 @@ def main() -> int:
         sys.stdout.write("\n")
         return 0
 
-    if args.baseline is None and args.roofline_targets is None:
-        either = " or --roofline-targets" if args.mode == "perf" else ""
+    if (
+        args.baseline is None
+        and args.roofline_targets is None
+        and args.agentx_gpu_reference is None
+    ):
+        either = (
+            ", --roofline-targets, or --agentx-gpu-reference"
+            if args.mode == "perf"
+            else ""
+        )
         parser.error(f"--baseline{either} is required unless --calibrate is set")
     if len(args.results_dir) != 1:
         parser.error("--results-dir may only be given once in check mode")
