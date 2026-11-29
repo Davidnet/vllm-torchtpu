@@ -1285,6 +1285,12 @@ class Eagle3Proposer:
                         target_hidden_states = self.draft_model.combine_hidden_states(
                             chunk.hidden_states
                         )
+                elif chunk.aux_hidden_states:
+                    # An MTP target that returns an aux hidden state returns
+                    # the one tensor its draft starts from in place of the
+                    # final hidden state, such as its residual streams before
+                    # a hyper-connection mix.
+                    (target_hidden_states,) = chunk.aux_hidden_states
                 else:
                     # MTP: does not use combine_hidden_states
                     target_hidden_states = chunk.hidden_states

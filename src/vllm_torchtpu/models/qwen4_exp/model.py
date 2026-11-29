@@ -86,13 +86,21 @@ class Qwen4ExpDecoderLayer(nn.Module):
     input and post-attention norms.
     """
 
-    def __init__(self, vllm_config: VllmConfig, prefix: str) -> None:
+    def __init__(
+        self, vllm_config: VllmConfig, prefix: str, *, layer_type: str | None = None
+    ) -> None:
+        """``layer_type`` is set for a layer outside the target stack (the MTP
+        head). The config's ``layer_types`` and ``ple_layer_ids`` describe
+        target layers only, so such a layer takes this type and no PLE."""
         super().__init__()
         config = cast(Qwen4ExpTextConfig, vllm_config.model_config.hf_text_config)
-        layer_types = config.layer_types
-        assert layer_types is not None
         layer_index = extract_layer_index(prefix)
-        self.layer_type = layer_types[layer_index]
+        is_target_layer = layer_type is None
+        if layer_type is None:
+            layer_types = config.layer_types
+            assert layer_types is not None
+            layer_type = layer_types[layer_index]
+        self.layer_type = layer_type
 
         # The Qwen3-Next layers read only fields the Qwen4Exp text config also
         # has; the transformers class just does not subclass Qwen3NextConfig.
@@ -120,7 +128,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         # its rank among them. Its state shares this layer's GDN state spec
         # (config.py admits PLE only on GDN layers).
         ple_layer_ids = config.ple_layer_ids or []
-        if layer_index + 1 in ple_layer_ids:
+        if is_target_layer and layer_index + 1 in ple_layer_ids:
             self.ple: Qwen4ExpPLELayer | None = Qwen4ExpPLELayer(
                 config,
                 sorted(set(ple_layer_ids)).index(layer_index + 1),
@@ -188,6 +196,8 @@ class Qwen4ExpModel(nn.Module):
         super().__init__()
         config = cast(Qwen4ExpTextConfig, vllm_config.model_config.hf_text_config)
         self.hc_count = config.hc_count
+        spec_config = vllm_config.speculative_config
+        self._serves_mtp = spec_config is not None and spec_config.method == "mtp"
         self.embed_tokens = VocabParallelEmbedding(
             config.vocab_size,
             config.hidden_size,
@@ -211,15 +221,20 @@ class Qwen4ExpModel(nn.Module):
         input_ids: torch.Tensor | None,
         positions: torch.Tensor,
         inputs_embeds: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         if inputs_embeds is None:
             assert input_ids is not None
             inputs_embeds = self.embed_input_ids(input_ids)
         hidden_states = inputs_embeds.repeat(1, self.hc_count)
         for layer in self.layers:
             hidden_states = layer(positions, hidden_states, input_ids)
-        hidden_states, _ = self.hyper_connection_mixer.mix(hidden_states)
-        return hidden_states
+        mixed, _ = self.hyper_connection_mixer.mix(hidden_states)
+        if self._serves_mtp:
+            # The MTP draft starts from the streams before the mix (mtp.py).
+            # They go out as the one aux hidden state, which Eagle3Proposer
+            # hands to an MTP draft in place of the mixed state.
+            return mixed, [hidden_states]
+        return mixed
 
 
 class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
@@ -268,7 +283,7 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
         positions: torch.Tensor,
         intermediate_tensors: object | None = None,
         inputs_embeds: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         if intermediate_tensors is not None:
             raise NotImplementedError("Qwen4Exp on TPU does not support PP")
         return self.model(input_ids, positions, inputs_embeds)
