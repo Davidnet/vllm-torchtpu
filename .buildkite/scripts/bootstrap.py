@@ -1507,12 +1507,17 @@ def run_bootstrap(
     child_env["CI_EXTRAS"] = ",".join(sorted(ctx.extras & _VALID_CI_EXTRAS))
     # pipeline_build.yml skips the -omni image build when this is non-empty.
     # Buildkite rejects the upload if a skip reason is over 70 characters.
+    # Only the omni steps of the tests lane run on that image, and only v7x's
+    # upload has them (pipeline_tests.yml).
     has_tests = any("tests" in stage for stage in suite.stages)
-    child_env["OMNI_IMAGE_SKIP"] = (
-        ""
-        if has_tests
-        else "Only the tests lane uses the -omni image; this build has none."
-    )
+    tests_generations = upload_generations(".buildkite/pipeline_tests.yml", ctx.extras)
+    if not has_tests:
+        omni_skip = "Only the tests lane uses the -omni image; this build has none."
+    elif tpu_generations.TPU_V7X not in tests_generations:
+        omni_skip = "Only v7x's tests use the -omni image; this build runs none on v7x."
+    else:
+        omni_skip = ""
+    child_env["OMNI_IMAGE_SKIP"] = omni_skip
     # Key the concurrency group on the commit author's email: every webhook
     # build carries it, whereas BUILDKITE_BUILD_CREATOR_EMAIL is missing when
     # the GitHub account is not linked to a Buildkite user.

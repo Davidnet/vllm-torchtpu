@@ -31,8 +31,8 @@ steps:
 
       - label: ":docker: Build and Push Omni CI Image"
         key: "build_docker_omni"
-        # Empty, and so not skipped, unless bootstrap.py uploads no tests lane,
-        # the only lane that runs on this image.
+        # Empty, and so not skipped, unless bootstrap.py uploads no tests lane
+        # for v7x: only its omni steps run on this image.
         skip: "${OMNI_IMAGE_SKIP:-}"
         agents:
           queue: cpu_64_core

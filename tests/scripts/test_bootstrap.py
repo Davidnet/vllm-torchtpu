@@ -2613,6 +2613,8 @@ class TestBootstrapUnits(unittest.TestCase):
                         "(extra `tpu-all`).",
                     ),
                 )
+                build_env = {u[0]: u[2] for u in rec.uploads}["build"]
+                self.assertEqual(build_env["OMNI_IMAGE_SKIP"], "")
                 if "BUILDKITE_PULL_REQUEST" in env:
                     rec = self._run_next_stage(rec)
                 self.assertEqual([u[0] for u in rec.uploads], uploads)
@@ -2681,6 +2683,12 @@ class TestBootstrapUnits(unittest.TestCase):
                         "integration lanes (extra `tpu-v6e`).",
                     ),
                 )
+                # Only v7x's upload has the omni steps, so no step of this
+                # build runs on the -omni image.
+                build_env = {u[0]: u[2] for u in rec.uploads}["build"]
+                omni_skip = build_env["OMNI_IMAGE_SKIP"]
+                self.assertIn("v7x", omni_skip)
+                self.assertLessEqual(len(omni_skip), 70)
                 if "BUILDKITE_PULL_REQUEST" in env:
                     rec = self._run_next_stage(rec)
                 self.assertEqual([u[0] for u in rec.uploads], uploads)
