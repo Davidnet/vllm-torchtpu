@@ -646,6 +646,41 @@ def _patch_vllm_compile_all_ranges() -> None:
         logger.info("Applied TPU patch: compile_all_ranges.")
 
 
+def _patch_fused_moe_config_non_gated() -> None:
+    """Allow non-gated MoE (is_act_and_mul=False) on TPU.
+
+    Upstream vLLM's FusedMoEConfig.__post_init__ restricts is_act_and_mul=False
+    to CUDA/ROCm/XPU. Wrap __post_init__ so TPU (including OOT TpuPlatform,
+    where is_tpu() is False and device_type == "tpu") passes this gate until
+    upstream vLLM admits TPU directly.
+    """
+    import vllm.platforms as vllm_platforms
+    from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
+
+    if getattr(FusedMoEConfig, "_tpu_non_gated_patch", False):
+        return
+
+    orig_post_init = FusedMoEConfig.__post_init__
+
+    def _patched_post_init(self) -> None:
+        try:
+            orig_post_init(self)
+        except NotImplementedError as exc:
+            plat = vllm_platforms.current_platform
+            is_tpu_plat = plat.is_tpu() or plat.device_type == "tpu"
+            if (
+                not self.is_act_and_mul
+                and is_tpu_plat
+                and "is_act_and_mul=False" in str(exc)
+            ):
+                return
+            raise
+
+    FusedMoEConfig.__post_init__ = _patched_post_init
+    FusedMoEConfig._tpu_non_gated_patch = True
+    logger.info("Applied TPU patch: FusedMoEConfig allows is_act_and_mul=False on TPU.")
+
+
 def _patch_sequence_parallel_moe_admission() -> None:
     """Gate vLLM's sequence-parallel MoE on TPU.
 
