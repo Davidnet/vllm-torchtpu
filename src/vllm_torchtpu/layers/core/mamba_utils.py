@@ -197,27 +197,24 @@ def gather_active_mamba_states(
     *,
     num_active: jax.Array,
 ) -> jax.Array:
-    """Gather float32 state rows only for active sequences needing carry.
+    """Gather float32 state rows for active sequences needing initial state.
 
-    Bounds the ``fori_loop`` to ``num_active`` (and ``0`` when ``should_read``
-    is all ``False``, e.g. fresh prefills) so 1 active request in a
-    ``max_reqs=128`` batch reads at most 1 state slot instead of all 128 rows.
+    Reads ``cache[safe_slots]`` for entries with ``should_read`` and
+    ``idx < num_active``, zeroing all other rows. Skips HBM reads when no
+    active sequence needs initial state (e.g., fresh prefills). Caller must
+    pre-clip ``safe_slots`` into ``[0, cache.shape[0] - 1]``.
     """
     k_cap = safe_slots.shape[0]
     out_zeros = jnp.zeros((k_cap, *cache.shape[1:]), dtype=jnp.float32)
-    bound = jnp.where(
-        jnp.any(should_read), jnp.clip(num_active, 0, k_cap), jnp.int32(0)
-    )
+    bound = jnp.clip(num_active, 0, k_cap)
+    active_read = should_read & (jnp.arange(k_cap, dtype=jnp.int32) < bound)
+    mask_shape = (k_cap,) + (1,) * (cache.ndim - 1)
 
-    def _body(idx: jax.Array, buf: jax.Array) -> jax.Array:
-        return jax.lax.cond(
-            should_read[idx],
-            lambda b: b.at[idx].set(cache[safe_slots[idx]].astype(jnp.float32)),
-            lambda b: b,
-            buf,
-        )
+    def _gather() -> jax.Array:
+        gathered = cache[safe_slots].astype(jnp.float32)
+        return jnp.where(active_read.reshape(mask_shape), gathered, jnp.float32(0.0))
 
-    return jax.lax.fori_loop(jnp.int32(0), bound, _body, out_zeros)
+    return jax.lax.cond(jnp.any(active_read), _gather, lambda: out_zeros)
 
 
 def pack_active_chunk_initial_states(
@@ -262,11 +259,15 @@ def scatter_mamba_states(
     *,
     num_active: jax.Array | None = None,
 ) -> jax.Array:
-    """Scatter per-request state updates into ``cache``, dropping invalid slots.
+    """Scatter per-request state updates into ``cache``, dropping invalid rows.
 
-    When ``num_active`` is provided, iterates only over ``[0, num_active)``
-    so 1 active request writes 1 state slot rather than scattering ``max_reqs``
-    slices into HBM.
+    Entries with ``valid_mask=False``, out-of-range ``state_indices`` (including
+    ``PAD_SLOT_ID=-1``), or ``idx >= num_active`` are routed to out-of-bounds
+    slot ``cache.shape[0]`` with ``mode="drop"`` so untargeted slots are never
+    modified.
+
+    Precondition: kept entries (those not dropped) must target unique slots;
+    duplicate kept slots have undefined write order.
     """
     num_slots = cache.shape[0]
     keep = valid_mask & (state_indices >= 0) & (state_indices < num_slots)
@@ -275,17 +276,14 @@ def scatter_mamba_states(
         return cache.at[scatter_slots].set(updates.astype(cache.dtype), mode="drop")
 
     bound = jnp.clip(num_active, 0, updates.shape[0])
+    keep = keep & (jnp.arange(updates.shape[0], dtype=jnp.int32) < bound)
+    scatter_slots = jnp.where(keep, state_indices, num_slots)
     updates_cast = updates.astype(cache.dtype)
-
-    def _body(idx: jax.Array, cur_cache: jax.Array) -> jax.Array:
-        return jax.lax.cond(
-            keep[idx],
-            lambda c: c.at[state_indices[idx]].set(updates_cast[idx]),
-            lambda c: c,
-            cur_cache,
-        )
-
-    return jax.lax.fori_loop(jnp.int32(0), bound, _body, cache)
+    return jax.lax.cond(
+        jnp.any(keep),
+        lambda: cache.at[scatter_slots].set(updates_cast, mode="drop"),
+        lambda: cache,
+    )
 
 
 def pack_ragged_ssm_chunks(
